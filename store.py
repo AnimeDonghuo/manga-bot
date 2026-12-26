@@ -284,6 +284,14 @@ class Store:
     def set_offset(self, value: int) -> None:
         self.state.update_one({"_id": "telegram_offset"}, {"$set": {"value": int(value)}}, upsert=True)
 
+    def get_setting(self, key: str, default: str = "") -> str:
+        """Small persisted key/value settings (e.g. the /tra translation language)."""
+        doc = self.state.find_one({"_id": f"setting:{key}"})
+        return str(doc["value"]) if doc and doc.get("value") is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.state.update_one({"_id": f"setting:{key}"}, {"$set": {"value": str(value)}}, upsert=True)
+
     def heartbeat(self, worker: str) -> None:
         self.state.update_one({"_id": f"heartbeat:{worker}"}, {"$set": {"at": utcnow()}}, upsert=True)
 

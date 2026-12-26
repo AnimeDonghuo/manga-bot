@@ -251,9 +251,10 @@ async def test_status_overview_is_readable(bot_env):
     _seed_status_jobs(store)
     out = await router.handle_message(msg("/status"))
     assert "📊" in out and "✅ 1 done" in out and "🚫 2 blocked" in out
-    assert "🎬 Video [720p]" in out and "🎬 Video [480p]" in out
+    assert "🎬 Video [480p]" in out  # blocked (active) job is listed
     assert "🖼 Images" in out
-    assert "40.1 MB" in out and "2:48" in out and "msg #4242" in out
+    # Completed jobs are NOT listed anymore (only in the counts header + detail views).
+    assert "msg #4242" not in out and "[720p]" not in out and "100%" not in out
     assert "too large (>50MB)" in out
     assert "Weibo login/IP wall" in out
     assert "#话题#" in out  # post preview, HTML stripped
@@ -272,6 +273,7 @@ async def test_status_detail_keeps_full_id_and_status(bot_env):
     assert "too large (>50MB)" in detail
     by_post = await router.handle_message(msg("/status 5380375116776595"))
     assert "status: done" in by_post and "status: blocked" in by_post
+    assert "40.1 MB" in by_post and "2:48" in by_post and "Telegram message: #4242" in by_post
 
 
 # --------------------------------------------------------------------- post dates
@@ -373,7 +375,7 @@ async def test_status_reply_has_refresh_button_and_poc_layout(bot_env):
     markup = getattr(out, "markup", None)
     assert markup and markup["inline_keyboard"][0][0]["callback_data"] == "status:refresh"
     assert "1. #话题#" in out  # numbered leech-style task with post preview
-    assert "[●●●●●●●●●●] 100%" in out  # progress bar for the done job
+    assert "[○○○○○○○○○○] Blocked" in out  # progress bar for an active job (no done jobs shown)
     assert "BOT STATS" in out and "UP:" in out
     assert "Past:" in out
 
@@ -477,3 +479,123 @@ def test_parse_post_datetime_values():
     assert weibo.parse_post_datetime("") is None
     # Ordering across the +0800 offset: 12:31 +0800 == 04:31 UTC < 05:00 UTC.
     assert dt < weibo.parse_post_datetime("2026-12-26 05:00:00")
+
+
+# --------------------------------------------------------------- translation (/tra)
+
+@pytest.mark.asyncio
+async def test_status_all_done_shows_no_active_tasks(bot_env):
+    router, store = bot_env
+    _seed_status_jobs(store)
+    store.update_job("7453780346:5380375116776595:video:480p25-avc1", None, status=st.DONE)
+    store.update_job("7453780346:5380375116776595:images", None, status=st.DONE)
+    out = await router.handle_message(msg("/status"))
+    assert "No active tasks" in out and "✅ 3 done" in out
+    assert "🎬 Video" not in out
+
+
+@pytest.mark.asyncio
+async def test_tra_prompt_has_language_buttons(bot_env):
+    router, store = bot_env
+    out = await router.handle_message(msg("/tra"))
+    assert "Off (original" in out
+    markup = getattr(out, "markup", None)
+    assert markup
+    datas = [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+    assert "tra:en" in datas and "tra:hi" in datas and "tra:off" in datas
+
+
+@pytest.mark.asyncio
+async def test_tra_textual_set_and_off(bot_env):
+    router, store = bot_env
+    out = await router.handle_message(msg("/tra en"))
+    assert "English" in out and store.get_setting("translate_to") == "en"
+    out = await router.handle_message(msg("/tra Hindi"))
+    assert store.get_setting("translate_to") == "hi"
+    out = await router.handle_message(msg("/tra off"))
+    assert "OFF" in out and store.get_setting("translate_to") == ""
+
+
+@pytest.mark.asyncio
+async def test_tra_button_sets_language_and_persists(bot_env):
+    _router, store = bot_env
+    tg = FakeCallbackTg()
+    sup = FakeSupervisor()
+    router = _cb_router(store, tg, sup)
+    await router.handle_callback_query(_query("tra:hi"))
+    assert store.get_setting("translate_to") == "hi"
+    assert "Hindi" in tg.edits[0][2]
+    assert tg.answers == [("q1", "🌐 Hindi")]
+
+
+def test_text_job_uses_saved_translation_language(world, monkeypatch):
+    import translator as translator_mod
+
+    world.store.set_setting("translate_to", "en")
+
+    async def fake_translate(text, target, **kw):
+        assert target == "en"
+        return "TRANSLATED: " + text
+
+    monkeypatch.setattr(translator_mod, "translate_text", fake_translate)
+    w = wk.Worker(world, "w")
+    post = weibo.Post(post_id="61", bid="b61", uid="7453780346", created_at=CREATED,
+                      text_raw="你好世界")
+    world.store.save_post(post)
+    world.store.enqueue("7453780346", "61", "text", {})
+    run(w.run_once())
+    assert world.tg.texts == ["TRANSLATED: 你好世界\n\n📅 26 Dec 2026"]
+
+
+def test_text_job_translation_failure_sends_original(world, monkeypatch):
+    import translator as translator_mod
+
+    world.store.set_setting("translate_to", "en")
+
+    async def boom(text, target, **kw):
+        raise RuntimeError("endpoint down")
+
+    monkeypatch.setattr(translator_mod, "translate_text", boom)
+    w = wk.Worker(world, "w")
+    post = weibo.Post(post_id="62", bid="b62", uid="7453780346", created_at=CREATED,
+                      text_raw="你好世界")
+    world.store.save_post(post)
+    world.store.enqueue("7453780346", "62", "text", {})
+    run(w.run_once())
+    assert world.tg.texts == ["你好世界\n\n📅 26 Dec 2026"]  # original, post not lost
+
+
+def test_html_post_translation_preserves_links(world, monkeypatch):
+    import translator as translator_mod
+
+    world.store.set_setting("translate_to", "en")
+
+    async def fake_html(html_text, target, **kw):
+        return html_text.replace("全新片尾曲已经上线啦", "The new ending song is out")
+
+    monkeypatch.setattr(translator_mod, "translate_html", fake_html)
+    w = wk.Worker(world, "w")
+    world.store.save_post(html_post("63"))
+    world.store.enqueue("7453780346", "63", "text", {})
+    run(w.run_once())
+    assert world.tg.parse_modes == ["HTML"]
+    assert "The new ending song is out" in world.tg.texts[0]
+    assert '<a href="https://video.weibo.com/show?fid=1034:5380364613648431">官微的微博视频</a>' in world.tg.texts[0]
+
+
+@needs_ffmpeg
+def test_video_caption_body_translated(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    import translator as translator_mod
+
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    world.store.set_setting("translate_to", "en")
+
+    async def fake_translate(text, target, **kw):
+        return "TRANSLATED BODY"
+
+    monkeypatch.setattr(translator_mod, "translate_text", fake_translate)
+    post = weibo.Post(post_id="64", bid="b64", uid="7453780346", created_at=CREATED,
+                      text_raw="原文本 exactly", has_video=True)
+    sent = _run_video(world, monkeypatch, tmp_path, post)
+    # Body translated; quality tag, date and source link untouched.
+    assert sent["caption"] == "[720p] TRANSLATED BODY\n📅 26 Dec 2026\nhttps://weibo.com/7453780346/b64"

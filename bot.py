@@ -13,6 +13,7 @@ _PROCESS_STARTED = time.monotonic()
 from typing import Any, Awaitable, Callable, Protocol
 
 import weibo
+from translator import LANGS
 from proxy_pool import ProxyFormatError, check_proxy, normalize_proxy, redact_proxy
 from redact import redact
 
@@ -39,6 +40,8 @@ HELP_TEXT = """Commands (owner only):
 /addproxy <scheme://[user:pass@]host:port> [more] - save proxy/proxies (socks5/http/https)
 /delproxy <proxy-url> - remove a saved proxy
 /checkproxy <proxy-url> - test a proxy in the background (latest-post API + video bytes)
+/tra - choose the post translation language (remembered; applied to new posts)
+/tra <code|off> - set it directly, e.g. /tra en, /tra hi, /tra off
 /restart - gracefully checkpoint and restart workers"""
 
 
@@ -69,6 +72,22 @@ def _redo_markup(feed_id: Any) -> dict[str, Any]:
 
 REDO_SCOPES = ("missing", "all", "videos")
 
+ACTIVE_JOB_STATUSES = ("queued", "running", "downloaded", "uploading", "failed", "blocked")
+
+
+def _tra_markup(current: str) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    codes = sorted(LANGS)
+    for i in range(0, len(codes), 2):
+        row = []
+        for code in codes[i:i + 2]:
+            label = ("✅ " if code == current else "") + LANGS[code]
+            row.append({"text": label, "callback_data": f"tra:{code}"})
+        rows.append(row)
+    rows.append([{"text": ("✅ " if not current else "") + "🚫 Off (original language)",
+                  "callback_data": "tra:off"}])
+    return {"inline_keyboard": rows}
+
 
 class Supervisor(Protocol):
     async def restart_workers(self) -> None: ...
@@ -94,6 +113,7 @@ class CommandRouter:
             "rss": self.cmd_rss, "addrss": self.cmd_addrss, "remrss": self.cmd_remrss,
             "about": self.cmd_about, "stats": self.cmd_stats, "status": self.cmd_status,
             "redo": self.cmd_redo, "restart": self.cmd_restart,
+            "tra": self.cmd_tra, "translate": self.cmd_tra,
             "proxy": self.cmd_proxy, "proxies": self.cmd_proxy,
             "addproxy": self.cmd_addproxy, "delproxy": self.cmd_delproxy,
             "checkproxy": self.cmd_checkproxy,
@@ -206,12 +226,32 @@ class CommandRouter:
         toast = "Done"
         try:
             if data == "status:refresh":
-                rows = self.ctx.store.recent_jobs(limit=20)
-                text = _status_overview(self.ctx.store, rows) if rows else "No jobs yet."
+                try:
+                    rows = self.ctx.store.recent_jobs(limit=20, statuses=ACTIVE_JOB_STATUSES)
+                except TypeError:
+                    rows = [r for r in self.ctx.store.recent_jobs(limit=50)
+                            if r.get("status") in ACTIVE_JOB_STATUSES]
+                text = (_status_overview(self.ctx.store, rows)
+                        if self.ctx.store.job_status_counts() else "No jobs yet.")
                 if tg is not None and chat_id is not None and message_id is not None:
                     await tg.edit_message_text(chat_id, int(message_id), text,
                                                reply_markup=_status_markup())
                 toast = "Updated ✅"
+            elif data.startswith("tra:"):
+                code = data[4:]
+                if code == "off":
+                    self.ctx.store.set_setting("translate_to", "")
+                    text = "🌐 Translation OFF - posts will be sent in the original language."
+                    toast = "Translation off"
+                elif code in LANGS:
+                    self.ctx.store.set_setting("translate_to", code)
+                    text = (f"🌐 Translation language set to {LANGS[code]} - new posts will be "
+                            "translated (text posts + video captions). Use /tra to change.")
+                    toast = f"🌐 {LANGS[code]}"
+                else:
+                    raise ValueError("bad language")
+                if tg is not None and chat_id is not None and message_id is not None:
+                    await tg.edit_message_text(chat_id, int(message_id), text)
             elif data.startswith("redo:"):
                 parts = data.split(":")
                 if len(parts) != 3 or parts[2] not in REDO_SCOPES:
@@ -256,8 +296,15 @@ class CommandRouter:
 
     async def cmd_status(self, _m: dict[str, Any], args: list[str]) -> str:
         if not args:
-            rows = self.ctx.store.recent_jobs(limit=20)
-            if not rows:
+            # Overview shows ACTIVE work only (no completed jobs cluttering it);
+            # totals in the header still count everything. Details stay available
+            # via /status <post-id> / <job-id>.
+            try:
+                rows = self.ctx.store.recent_jobs(limit=20, statuses=ACTIVE_JOB_STATUSES)
+            except TypeError:  # older store without the statuses filter
+                rows = [r for r in self.ctx.store.recent_jobs(limit=50)
+                        if r.get("status") in ACTIVE_JOB_STATUSES]
+            if not self.ctx.store.job_status_counts():
                 return "No jobs yet."
             return RichReply(_status_overview(self.ctx.store, rows), markup=_status_markup())
         if len(args) != 1:
@@ -272,6 +319,29 @@ class CommandRouter:
         if not jobs:
             return f"No jobs for post {key}."
         return "\n\n".join(_job_detail(j) for j in jobs)[:REPLY_LIMIT]
+
+    async def cmd_tra(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:
+        """Choose the post translation language (persisted; applied to new posts).
+
+        Bare /tra shows language buttons; /tra <code|name|off> sets it directly.
+        """
+        store = self.ctx.store
+        if args:
+            a = args[0].lower()
+            if a in ("off", "none", "original"):
+                store.set_setting("translate_to", "")
+                return "🌐 Translation OFF - posts will be sent in the original language."
+            code = a if a in LANGS else next((k for k, v in LANGS.items() if v.lower() == a), None)
+            if code:
+                store.set_setting("translate_to", code)
+                return f"🌐 Translation language set to {LANGS[code]} - new posts will be translated."
+            return "Usage: /tra [en|hi|es|fr|de|it|pt|ru|ja|ko|off] - or just /tra to pick with buttons."
+        current = store.get_setting("translate_to", "") if hasattr(store, "get_setting") else ""
+        cur_name = LANGS.get(current, "Off (original language)")
+        text = (f"🌐 Translate new posts to: {cur_name}\n"
+                "Pick a language - it will be remembered and applied to every new post "
+                "(text posts + video captions). If translation is unreachable, the original is sent.")
+        return RichReply(text, markup=_tra_markup(current))
 
     async def cmd_redo(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:
         force = "--force" in args
@@ -627,6 +697,10 @@ def _status_overview(store: Any, rows: list[dict[str, Any]]) -> str:
     order = ["done", "queued", "running", "downloaded", "uploading", "failed", "blocked"]
     summary = " \u00b7 ".join(f"{STATUS_EMOJI[s]} {counts.get(s, 0)} {s}" for s in order if counts.get(s, 0))
     lines = [f"\U0001f4ca Tasks \u2014 {summary}" if summary else "\U0001f4ca Latest tasks:"]
+    if not rows:
+        lines.append("\u2705 No active tasks \u2014 everything is completed.")
+        lines.append("\nDetail: /status <post-id> or /status <job-id> \u00b7 press \U0001f504 Refresh to update here")
+        return "\n".join(lines)[:REPLY_LIMIT]
     priority = {"running": 0, "uploading": 0, "downloaded": 0, "queued": 1,
                 "blocked": 2, "failed": 2, "done": 3}
     ordered = sorted(rows, key=lambda r: priority.get(str(r.get("status") or ""), 4))

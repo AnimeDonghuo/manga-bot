@@ -15,6 +15,7 @@ import httpx
 
 import media
 import store as st
+import translator
 import weibo
 from config import BOT_API_UPLOAD_LIMIT
 from redact import redact
@@ -362,6 +363,35 @@ class Worker:
             self.d.store.mark_failed(jid, redact(exc), job.get("attempts", 1), owner=self.worker_id)
             log.exception("job %s failed: %s", jid, redact(exc))
 
+    def _target_lang(self) -> str:
+        """Owner-chosen translation language (/tra), persisted in the state store."""
+        try:
+            return str(self.d.store.get_setting("translate_to", "") or "")
+        except Exception:  # noqa: BLE001 - a broken setting must never block uploads
+            return ""
+
+    async def _maybe_translate(self, text: str, *, html: bool) -> str:
+        """Translate post text to the /tra language when one is set.
+
+        Best-effort: tries direct then saved proxies (same as other fetches) and
+        falls back to the original text on any failure, so posts are never lost
+        because the translation endpoint is unreachable.
+        """
+        target = self._target_lang()
+        if not target or not text.strip():
+            return text
+
+        async def op(proxy: str | None) -> str:
+            if html:
+                return await translator.translate_html(text, target, proxy=proxy)
+            return await translator.translate_text(text, target, proxy=proxy)
+
+        try:
+            return await self.with_fallback(op, f"translate post to {target}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("translation to %s failed, sending original text: %s", target, redact(exc))
+            return text
+
     @staticmethod
     def _date_footer(post: dict[str, Any]) -> str:
         label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
@@ -370,8 +400,9 @@ class Worker:
     async def _do_text(self, job: dict[str, Any]) -> None:
         post = self.d.store.get_post(job["uid"], job["post_id"])
         parse_mode = post.get("text_parse_mode") or None
+        raw_text = await self._maybe_translate(post["text_raw"], html=(parse_mode == "HTML"))
         # Date footer in normal style (e.g. "📅 26 Dec 2026") so the post's date is obvious.
-        full_text = post["text_raw"] + self._date_footer(post)
+        full_text = raw_text + self._date_footer(post)
         # HTML-derived posts (links embedded as in the original) need tag-safe splitting;
         # plain text_raw posts are kept as-is apart from the date footer.
         chunks = (weibo.split_telegram_html(full_text) if parse_mode == "HTML"
@@ -521,7 +552,7 @@ class Worker:
                     "enable the large-file backend, then /redo")
             self.d.store.update_job(jid, owner, status=st.UPLOADING)
             meta = self.d.store.get_job(jid) or {}
-            caption, parse_mode = self._video_caption(job, meta)
+            caption, parse_mode = await self._video_caption(job, meta)
             res = await self.d.uploader.send_video(
                 self.d.channel_id, path, duration=int(round(meta.get("duration") or 0)),
                 width=int(meta.get("width") or job.get("width") or 0),
@@ -544,7 +575,7 @@ class Worker:
                 if p:
                     _rm(p)
 
-    def _video_caption(self, job: dict[str, Any], meta: dict[str, Any]) -> tuple[str, str | None]:
+    async def _video_caption(self, job: dict[str, Any], meta: dict[str, Any]) -> tuple[str, str | None]:
         """Caption like leech bots: ``[720p] <original post text>`` + source link last.
 
         Links stay embedded (HTML) when the post text was converted from Weibo HTML;
@@ -554,6 +585,8 @@ class Worker:
         post = self.d.store.get_post(job["uid"], job["post_id"]) or {}
         display = str(post.get("text_raw") or "")
         parse_mode = post.get("text_parse_mode") or None
+        if display:
+            display = await self._maybe_translate(display, html=(parse_mode == "HTML"))
         height = job.get("height") or (meta or {}).get("height") or 0
         if height:
             quality = f"[{int(height)}p]"
