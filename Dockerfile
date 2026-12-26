@@ -17,7 +17,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
 
-COPY config.py redact.py weibo.py media.py store.py telegram_api.py worker.py bot.py web.py proxy_pool.py main.py ./
+COPY *.py ./
 
 RUN useradd --create-home --uid 10001 app \
  && mkdir -p /tmp/weibo-bot \
