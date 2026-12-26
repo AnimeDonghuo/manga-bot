@@ -224,19 +224,30 @@ class Worker:
         if post.has_video:
             self.d.store.enqueue(post.uid, post.post_id, "resolve", {"post_url": post.url})
 
-    async def redo_feed(self, feed: dict[str, Any], force: bool, max_pages: int = 50) -> dict[str, Any]:
-        """Paginate the feed history, enqueue everything missing, then requeue incomplete work."""
+    async def redo_feed(self, feed: dict[str, Any], force: bool = False, scope: str = "missing",
+                        max_pages: int = 50) -> dict[str, Any]:
+        """Paginate the feed history, enqueue missing work, then requeue per scope.
+
+        scope: "missing" (failed/blocked/missing only, done untouched), "all" (force: re-send
+        everything), "videos" (force for video jobs only; text/images untouched).
+        """
         uid = feed["uid"]
+        if scope == "all":
+            force = True
         posts = await self._http_list(uid, max_pages=max_pages)
         added = 0
         for post in posts:
             self.d.store.save_post(post)
             before = self.d.store.jobs_for_post(uid, post.post_id)
-            self.enqueue_post(post)
+            if scope == "videos":
+                if post.has_video:
+                    self.d.store.enqueue(post.uid, post.post_id, "resolve", {"post_url": post.url})
+            else:
+                self.enqueue_post(post)
             after = self.d.store.jobs_for_post(uid, post.post_id)
             added += max(0, len(after) - len(before))
-        counts = self.d.store.requeue_for_redo(uid, force=force)
-        return {"posts_scanned": len(posts), "jobs_added": added, **counts}
+        counts = self.d.store.requeue_for_redo(uid, force=force, videos_only=(scope == "videos"))
+        return {"posts_scanned": len(posts), "jobs_added": added, "scope": scope, **counts}
 
     # ------------------------------------------------------------- job processing
     async def run_once(self) -> bool:
@@ -279,34 +290,47 @@ class Worker:
             self.d.store.mark_failed(jid, redact(exc), job.get("attempts", 1), owner=self.worker_id)
             log.exception("job %s failed: %s", jid, redact(exc))
 
+    @staticmethod
+    def _date_footer(post: dict[str, Any]) -> str:
+        label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
+        return f"\n\n📅 {label}" if label else ""
+
     async def _do_text(self, job: dict[str, Any]) -> None:
         post = self.d.store.get_post(job["uid"], job["post_id"])
         parse_mode = post.get("text_parse_mode") or None
+        # Date footer in normal style (e.g. "📅 26 Dec 2026") so the post's date is obvious.
+        full_text = post["text_raw"] + self._date_footer(post)
         # HTML-derived posts (links embedded as in the original) need tag-safe splitting;
-        # plain text_raw posts are sent exactly as before.
-        chunks = (weibo.split_telegram_html(post["text_raw"]) if parse_mode == "HTML"
-                  else weibo.split_text_exact(post["text_raw"]))
+        # plain text_raw posts are kept as-is apart from the date footer.
+        chunks = (weibo.split_telegram_html(full_text) if parse_mode == "HTML"
+                  else weibo.split_text_exact(full_text))
         sent = int(job.get("sent_chunks", 0))
         ids = list(job.get("tg_message_ids", []))
         for i in range(sent, len(chunks)):
             msg_ids = await self.d.tg.send_texts(self.d.channel_id, [chunks[i]], parse_mode=parse_mode)
             ids.extend(msg_ids)
-            self.d.store.update_job(job["_id"], self.worker_id, sent_chunks=i + 1, tg_message_ids=ids)
+            self.d.store.update_job(job["_id"], self.worker_id, sent_chunks=i + 1,
+                                    total_chunks=len(chunks), tg_message_ids=ids)
         self.d.store.update_job(job["_id"], self.worker_id, status=st.DONE, tg_message_ids=ids,
+                                total_chunks=len(chunks),
                                 uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)
 
     async def _do_images(self, job: dict[str, Any]) -> None:
         urls: list[str] = list(job.get("image_urls") or [])
         sent = int(job.get("sent_images", 0))
         ids = list(job.get("tg_message_ids", []))
+        post = self.d.store.get_post(job["uid"], job["post_id"]) or {}
+        date_label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
         for i in range(sent, len(urls)):
             path = await self._download_image(urls[i], job)
             try:
                 size = os.path.getsize(path)
+                # Date in the image description (first image only, like the post text date).
+                caption = f"📅 {date_label}" if (i == 0 and date_label) else None
                 if size <= IMAGE_PHOTO_LIMIT:
-                    msg = await self.d.tg.send_photo(self.d.channel_id, path, caption=None)
+                    msg = await self.d.tg.send_photo(self.d.channel_id, path, caption=caption)
                 else:
-                    msg = await self.d.tg.send_document(self.d.channel_id, path, caption=None)
+                    msg = await self.d.tg.send_document(self.d.channel_id, path, caption=caption)
                 ids.append(int(msg["message_id"]))
             finally:
                 _rm(path)
@@ -431,20 +455,19 @@ class Worker:
             m = re.match(r"(\d+)p", job.get("label") or "")
             quality = f"[{m.group(1)}p]" if m else "[video]"
         link = str(job.get("post_url") or "")
+        date_label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
+        suffix = (f"\n📅 {date_label}" if date_label else "") + (f"\n{link}" if link else "")
         limit = 1024  # Telegram caption limit (UTF-16 code units)
         if parse_mode == "HTML" and display:
             head = quality + " "
-            budget = limit - weibo.utf16_len(head) - weibo.utf16_len(link) - 1
+            budget = limit - weibo.utf16_len(head) - weibo.utf16_len(suffix)
             body = weibo.truncate_telegram_html(display, max(0, budget))
-            caption = (head + body).rstrip()
-            if link:
-                caption += "\n" + link
+            caption = (head + body).rstrip() + suffix
             return caption, "HTML"
-        budget = limit - weibo.utf16_len(quality) - weibo.utf16_len(link) - 2
+        budget = limit - weibo.utf16_len(quality) - weibo.utf16_len(suffix) - 1
         body = weibo.truncate_plain(display, max(0, budget)) if display else ""
         caption = f"{quality} {body}".strip()
-        if link:
-            caption = f"{caption}\n{link}" if caption else link
+        caption = f"{caption}{suffix}" if caption else suffix.lstrip("\n")
         return caption, None
 
     async def _download_and_prepare(self, job: dict[str, Any], name: str) -> tuple[str, str, dict[str, Any]]:

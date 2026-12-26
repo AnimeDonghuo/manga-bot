@@ -20,6 +20,7 @@ class FakeTg:
         self.texts = []
         self.parse_modes = []
         self.photos = []
+        self.photo_captions = []
         self.docs = []
         self._mid = 100
 
@@ -37,6 +38,7 @@ class FakeTg:
 
     async def send_photo(self, chat, path, caption=None):
         self.photos.append(path)
+        self.photo_captions.append(caption)
         return {"message_id": self._next()}
 
     async def send_document(self, chat, path, caption=None):
@@ -278,3 +280,29 @@ def test_transient_failure_retries_with_backoff(world):
     run(w.run_once())
     job = world.store.get_job("7453780346:1:text")
     assert job["status"] == st.FAILED and job["next_attempt_at"] > st.utcnow()
+
+
+def test_redo_videos_scope_only_touches_video_jobs(world, monkeypatch):
+    w = wk.Worker(world, "w1")
+    world.store.add_feed("7453780346", 1)
+    vpost = post("10", "video post", video=True)
+    tpost = post("11", "text post")
+    world.store.save_post(vpost)
+    world.store.save_post(tpost)
+    for kind in ("text", "resolve", "video:720p25-avc1"):
+        world.store.enqueue("7453780346", "10", kind, {})
+        world.store.update_job(f"7453780346:10:{kind}", None, status=st.DONE)
+    world.store.enqueue("7453780346", "11", "text", {})
+    world.store.update_job("7453780346:11:text", None, status=st.DONE)
+
+    async def fake_list(uid, max_pages):
+        return [vpost, tpost]
+
+    monkeypatch.setattr(w, "_http_list", fake_list)
+    result = run(w.redo_feed(world.store.get_feed(1), scope="videos"))
+    assert result["scope"] == "videos" and result["queued"] >= 2
+    # Video work is queued again; text work stays done (untouched).
+    assert world.store.get_job("7453780346:10:video:720p25-avc1")["status"] == st.QUEUED
+    assert world.store.get_job("7453780346:10:resolve")["status"] == st.QUEUED
+    assert world.store.get_job("7453780346:10:text")["status"] == st.DONE
+    assert world.store.get_job("7453780346:11:text")["status"] == st.DONE

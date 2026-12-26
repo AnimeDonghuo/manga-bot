@@ -5,6 +5,7 @@ Text is never cleaned: ``text_raw`` is stored and sent exactly as Weibo returned
 from __future__ import annotations
 
 import asyncio
+import datetime
 import html as _html_lib
 import logging
 import re
@@ -135,6 +136,41 @@ class Post:
     @property
     def url(self) -> str:
         return f"https://weibo.com/{self.uid}/{self.bid}"
+
+
+_MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _date_label_from_ymd(year: int, month: int, day: int) -> str | None:
+    if 1 <= month <= 12 and 1 <= day <= 31 and year > 0:
+        return f"{day} {_MONTH_ABBR[month - 1]} {year}"
+    return None
+
+
+def post_date_label(created_at: str | None) -> str | None:
+    """Human date label for a post, e.g. ``26 Dec 2026`` (normal style, as requested).
+
+    Parses the API's ``created_at`` (``Sat Dec 26 12:31:00 +0800 2026``) plus ISO and
+    Chinese ``2026年12月26日`` fallbacks. Uses the date as shown by Weibo (its own
+    timezone), not a converted one. Returns None when unparseable.
+    """
+    s = (created_at or "").strip()
+    if not s:
+        return None
+    for fmt in ("%a %b %d %H:%M:%S %z %Y", "%a %b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+            return _date_label_from_ymd(dt.year, dt.month, dt.day)
+        except ValueError:
+            continue
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        return _date_label_from_ymd(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", s)
+    if m:
+        return _date_label_from_ymd(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return None
 
 
 def _pic_urls(mblog: dict[str, Any]) -> list[str]:

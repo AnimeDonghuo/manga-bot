@@ -16,8 +16,8 @@ class Supervisor:
     async def restart_workers(self):
         self.restarts += 1
 
-    def start_redo(self, feed, force):
-        self.redo_calls.append((feed["feed_id"], force))
+    def start_redo(self, feed, force=False, scope="missing"):
+        self.redo_calls.append((feed["feed_id"], scope))
 
 
 @pytest.fixture
@@ -81,10 +81,19 @@ async def test_argument_validation(env):
 async def test_redo_flags_and_supervisor(env):
     router, store, sup = env
     await router.handle_message(msg("/addrss 7453780346"))
+    # Bare /redo asks first (buttons) and does not start anything yet.
     r1 = await router.handle_message(msg("/redo 1"))
-    assert "uploaded items are skipped" in r1
+    assert "what should I redo" in r1 and "Videos only" in r1
+    assert getattr(r1, "markup", None), "redo prompt should carry inline buttons"
+    buttons = [b for row in r1.markup["inline_keyboard"] for b in row]
+    assert [b["callback_data"] for b in buttons] == ["redo:1:missing", "redo:1:all", "redo:1:videos"]
+    assert sup.redo_calls == []
+    # Textual scopes and --force start immediately.
+    r2 = await router.handle_message(msg("/redo 1 videos"))
+    assert "videos only" in r2
     await router.handle_message(msg("/redo 1 --force"))
-    assert sup.redo_calls == [(1, False), (1, True)]
+    await router.handle_message(msg("/redo 1 missing"))
+    assert sup.redo_calls == [(1, "videos"), (1, "all"), (1, "missing")]
     assert "No feed" in await router.handle_message(msg("/redo 42"))
 
 

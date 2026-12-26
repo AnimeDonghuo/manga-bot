@@ -99,7 +99,7 @@ class TelegramClient:
 
     async def get_updates(self, offset: int, timeout: int = 25) -> list[dict[str, Any]]:
         return await self._call("getUpdates", {"offset": offset, "timeout": timeout,
-                                               "allowed_updates": ["message"]}, timeout=timeout + 15)
+                                               "allowed_updates": ["message", "callback_query"]}, timeout=timeout + 15)
 
     async def send_text(self, chat_id: str | int, text: str, parse_mode: str | None = None) -> dict[str, Any]:
         # parse_mode is None (default) for exact plain text; "HTML" only for text we converted
@@ -108,6 +108,37 @@ class TelegramClient:
         if parse_mode:
             data["parse_mode"] = parse_mode
         return await self._call("sendMessage", data)
+
+    async def send_message(self, chat_id: str | int, text: str, parse_mode: str | None = None,
+                           reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Send a message, optionally with an inline keyboard (used for /status and /redo)."""
+        data: dict[str, Any] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+        if parse_mode:
+            data["parse_mode"] = parse_mode
+        if reply_markup:
+            data["reply_markup"] = reply_markup
+        return await self._call("sendMessage", data)
+
+    async def edit_message_text(self, chat_id: str | int, message_id: int, text: str,
+                                parse_mode: str | None = None,
+                                reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Edit an existing message in place (leech-style /status refresh button)."""
+        data: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text,
+                                "disable_web_page_preview": True}
+        if parse_mode:
+            data["parse_mode"] = parse_mode
+        if reply_markup:
+            data["reply_markup"] = reply_markup
+        return await self._call("editMessageText", data)
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None,
+                                    show_alert: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            data["text"] = text
+        if show_alert:
+            data["show_alert"] = True
+        return await self._call("answerCallbackQuery", data)
 
     async def send_texts(self, chat_id: str | int, chunks: list[str],
                          parse_mode: str | None = None) -> list[int]:

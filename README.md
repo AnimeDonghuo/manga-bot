@@ -73,12 +73,21 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
 
 - `/redo` pages through history, enqueues missing work and resumes failed/blocked jobs. Uploaded items are skipped.
   `--force` explicitly re-sends everything for that feed (duplicates in the channel are expected in that case).
-- `/status` shows a readable summary (emoji counts, jobs grouped by post with a text preview, human
-  error hints); `/status <post-id>` or `/status <job-id>` shows the full detail for one job.
+- `/status` shows a leech-bot-style summary: numbered tasks with progress bars (`[●●●○○] 50%` —
+  real % for text/image jobs, status-based otherwise), size/duration, elapsed "Past", human error
+  hints, and a BOT STATS footer (CPU/RAM/FREE/UP). The message carries a persistent **🔄 Refresh**
+  button that edits the same message in place; `/status <post-id>` or `/status <job-id>` shows the
+  full detail for one job.
+- `/redo <feed-id>` now **asks first** with inline buttons — 🔁 failed/blocked/missing only,
+  📤 all latest posts, 🎬 videos only — instead of starting immediately. The same choices work as
+  text: `/redo <id> missing|all|videos`, and `--force` still means "all".
 - Posts are sent as clean formatted text: when the mobile API omits `text_raw`, its HTML `text` is
   converted so links stay **embedded as hyperlinks** exactly as in the post (no raw `<a>`/`<span>`
   markup). Video captions follow leech-bot style — `[720p]` quality + the original post text
   (links embedded) + the source URL last, truncated to Telegram's 1024-char caption limit.
+- Every post carries its Weibo date in normal style (e.g. `📅 26 Dec 2026`): as a footer line on
+  text posts, as the caption of the first image, and as a line in the video caption above the
+  source URL — so you can see which date a post is from at a glance.
 - Non-owner messages get no reply and no data; the attempt is logged by user ID only.
 
 ## Koyeb

@@ -140,8 +140,18 @@ class App:
                     if msg:
                         reply = await self.router.handle_message(msg)
                         if reply:
-                            for chunk in split_text_exact(reply, 4000):
-                                await self.tg.send_text(msg["chat"]["id"], chunk)
+                            markup = getattr(reply, "markup", None)
+                            if markup:
+                                # Inline-button replies (status/redo prompts) go as one
+                                # message with the keyboard attached; it stays in chat.
+                                await self.tg.send_message(msg["chat"]["id"], str(reply),
+                                                           reply_markup=markup)
+                            else:
+                                for chunk in split_text_exact(reply, 4000):
+                                    await self.tg.send_text(msg["chat"]["id"], chunk)
+                    query = upd.get("callback_query")
+                    if query:
+                        await self.router.handle_callback_query(query)
                     self.store.set_offset(int(upd["update_id"]) + 1)
             except asyncio.CancelledError:
                 raise
@@ -165,11 +175,11 @@ class App:
                 backoff *= 2
 
     # ------------------------------------------------------------- supervisor API
-    def start_redo(self, feed: dict[str, Any], force: bool) -> None:
+    def start_redo(self, feed: dict[str, Any], force: bool = False, scope: str = "missing") -> None:
         async def run() -> None:
             assert self.worker is not None
             try:
-                result = await self.worker.redo_feed(feed, force=force)
+                result = await self.worker.redo_feed(feed, force=force, scope=scope)
                 log.info("redo feed %s done: %s", feed["feed_id"], result)
             except Exception as exc:  # noqa: BLE001
                 log.error("redo feed %s failed: %s", feed["feed_id"], redact(exc, self.s.secrets))

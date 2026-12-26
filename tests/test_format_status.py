@@ -272,3 +272,171 @@ async def test_status_detail_keeps_full_id_and_status(bot_env):
     assert "too large (>50MB)" in detail
     by_post = await router.handle_message(msg("/status 5380375116776595"))
     assert "status: done" in by_post and "status: blocked" in by_post
+
+
+# --------------------------------------------------------------------- post dates
+
+CREATED = "Sat Dec 26 12:31:00 +0800 2026"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Sat Dec 26 12:31:00 +0800 2026", "26 Dec 2026"),
+    ("Fri Jan 2 01:05:06 +0800 2026", "2 Jan 2026"),
+    ("2026-12-26 12:31:00", "26 Dec 2026"),
+    ("2026年12月26日 12:31", "26 Dec 2026"),
+    ("", None),
+    ("not a date", None),
+])
+def test_post_date_label_formats(raw, expected):
+    assert weibo.post_date_label(raw) == expected
+
+
+def test_text_job_appends_date_footer(world):
+    w = wk.Worker(world, "w")
+    post = weibo.Post(post_id="51", bid="b51", uid="7453780346", created_at=CREATED,
+                      text_raw="hello 2026")
+    world.store.save_post(post)
+    world.store.enqueue("7453780346", "51", "text", {})
+    run(w.run_once())
+    assert world.tg.texts == ["hello 2026\n\n📅 26 Dec 2026"]
+    job = world.store.get_job("7453780346:51:text")
+    assert job["status"] == st.DONE and job["total_chunks"] == 1
+
+
+def test_images_job_first_photo_caption_has_date(world, monkeypatch, tmp_path):
+    w = wk.Worker(world, "w")
+    post = weibo.Post(post_id="52", bid="b52", uid="7453780346", created_at=CREATED, text_raw="pics",
+                      image_urls=["https://wx1.sinaimg.cn/a.jpg", "https://wx1.sinaimg.cn/b.jpg"])
+    world.store.save_post(post)
+    world.store.enqueue("7453780346", "52", "images",
+                        {"image_urls": post.image_urls, "sent_images": 0})
+
+    async def fake_download(self, url, job):
+        path = tmp_path / "img.jpg"
+        path.write_bytes(b"\xff\xd8\xff")
+        return str(path)
+
+    monkeypatch.setattr(wk.Worker, "_download_image", fake_download)
+    run(w.run_once())
+    assert world.tg.photo_captions[0] == "📅 26 Dec 2026"
+    assert world.tg.photo_captions[1] is None
+
+
+@needs_ffmpeg
+def test_video_caption_includes_date(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    post = weibo.Post(post_id="53", bid="b53", uid="7453780346", created_at=CREATED,
+                      text_raw="原文本 exactly", has_video=True)
+    sent = _run_video(world, monkeypatch, tmp_path, post)
+    assert sent["caption"] == "[720p] 原文本 exactly\n📅 26 Dec 2026\nhttps://weibo.com/7453780346/b53"
+    assert weibo.utf16_len(sent["caption"]) <= 1024
+
+
+# ------------------------------------------------------------- buttons / callbacks
+
+class FakeCallbackTg:
+    def __init__(self):
+        self.edits = []
+        self.answers = []
+
+    async def edit_message_text(self, chat_id, message_id, text, parse_mode=None, reply_markup=None):
+        self.edits.append((chat_id, message_id, text, reply_markup))
+        return {"ok": True}
+
+    async def answer_callback_query(self, qid, text=None, show_alert=False):
+        self.answers.append((qid, text))
+        return {"ok": True}
+
+
+class FakeSupervisor:
+    def __init__(self):
+        self.redo_calls = []
+
+    def start_redo(self, feed, force=False, scope="missing"):
+        self.redo_calls.append((feed["feed_id"], scope))
+
+
+def _cb_router(store, tg, sup):
+    return CommandRouter(Context(store=store, tg=tg, supervisor=sup, owner_user_id=OWNER))
+
+
+def _query(data, user=OWNER, mid=55, chat=999, qid="q1"):
+    return {"id": qid, "data": data, "from": {"id": user},
+            "message": {"chat": {"id": chat}, "message_id": mid}}
+
+
+@pytest.mark.asyncio
+async def test_status_reply_has_refresh_button_and_poc_layout(bot_env):
+    router, store = bot_env
+    _seed_status_jobs(store)
+    out = await router.handle_message(msg("/status"))
+    markup = getattr(out, "markup", None)
+    assert markup and markup["inline_keyboard"][0][0]["callback_data"] == "status:refresh"
+    assert "1. #话题#" in out  # numbered leech-style task with post preview
+    assert "[●●●●●●●●●●] 100%" in out  # progress bar for the done job
+    assert "BOT STATS" in out and "UP:" in out
+    assert "Past:" in out
+
+
+@pytest.mark.asyncio
+async def test_status_refresh_button_edits_same_message(bot_env):
+    _router, store = bot_env
+    _seed_status_jobs(store)
+    tg = FakeCallbackTg()
+    router = _cb_router(store, tg, FakeSupervisor())
+    await router.handle_callback_query(_query("status:refresh"))
+    assert len(tg.edits) == 1
+    chat_id, message_id, text, markup = tg.edits[0]
+    assert (chat_id, message_id) == (999, 55)
+    assert "📊 Tasks" in text and markup["inline_keyboard"][0][0]["text"] == "🔄 Refresh"
+    assert tg.answers == [("q1", "Updated ✅")]
+
+
+@pytest.mark.asyncio
+async def test_redo_button_starts_chosen_scope(bot_env):
+    _router, store = bot_env
+    store.add_feed("7453780346", 1)
+    tg = FakeCallbackTg()
+    sup = FakeSupervisor()
+    router = _cb_router(store, tg, sup)
+    await router.handle_callback_query(_query("redo:1:videos"))
+    assert sup.redo_calls == [(1, "videos")]
+    assert "videos only" in tg.edits[0][2]
+    assert tg.answers == [("q1", "Redo started 🔁")]
+
+
+@pytest.mark.asyncio
+async def test_callback_from_non_owner_is_denied(bot_env):
+    _router, store = bot_env
+    store.add_feed("7453780346", 1)
+    tg = FakeCallbackTg()
+    sup = FakeSupervisor()
+    router = _cb_router(store, tg, sup)
+    await router.handle_callback_query(_query("redo:1:all", user=999))
+    assert sup.redo_calls == [] and tg.edits == []
+    assert tg.answers == [("q1", "Not authorized")]
+
+
+def test_edit_and_answer_callback_api_fields():
+    seen = {}
+
+    async def handler(request):
+        seen[request.path.rsplit("/", 1)[-1]] = await request.json()
+        return web.json_response({"ok": True, "result": True})
+
+    async def go():
+        server = await _server(handler)
+        try:
+            base = str(server.make_url("")).rstrip("/")
+            async with TelegramClient(TOKEN, api_base=base) as tg:
+                await tg.edit_message_text(999, 55, "new text",
+                                           reply_markup={"inline_keyboard": []})
+                await tg.answer_callback_query("q1", "Updated ✅")
+        finally:
+            await server.close()
+
+    run(go())
+    assert seen["editMessageText"]["message_id"] == 55
+    assert seen["editMessageText"]["chat_id"] == 999
+    assert "reply_markup" in seen["editMessageText"]
+    assert seen["answerCallbackQuery"] == {"callback_query_id": "q1", "text": "Updated ✅"}

@@ -190,13 +190,18 @@ class Store:
                                "Check the channel, then /redo <feed> --force to re-send."}})
         return int(res.modified_count) + int(blocked.modified_count)
 
-    def requeue_for_redo(self, uid: str, force: bool) -> dict[str, int]:
-        """Rebuild the queue for one feed. Without force, done jobs are never touched (no duplicate uploads)."""
+    def requeue_for_redo(self, uid: str, force: bool, videos_only: bool = False) -> dict[str, int]:
+        """Rebuild the queue for one feed. Without force, done jobs are never touched (no duplicate uploads).
+
+        videos_only: force semantics restricted to resolve/video jobs (text/images untouched).
+        """
         counts = {"queued": 0, "skipped_done": 0}
         base = {"uid": uid}
         counts["skipped_done"] = self.jobs.count_documents({**base, "status": DONE})
-        if force:
-            res = self.jobs.update_many({**base, "status": {"$in": [DONE, FAILED, BLOCKED, QUEUED]}},
+        video_filter = {"$or": [{"kind": "resolve"}, {"kind": {"$regex": "^video:"}}]} if videos_only else {}
+        if force or videos_only:
+            query = {**base, **video_filter, "status": {"$in": [DONE, FAILED, BLOCKED, QUEUED]}}
+            res = self.jobs.update_many(query,
                                         {"$set": {"status": QUEUED, "attempts": 0, "error": None,
                                                   "next_attempt_at": utcnow(), "force": True}})
         else:

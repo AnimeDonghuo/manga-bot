@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import shutil
+import time
 from dataclasses import dataclass
+
+_PROCESS_STARTED = time.monotonic()
 from typing import Any, Awaitable, Callable, Protocol
 
 import weibo
@@ -28,8 +33,8 @@ HELP_TEXT = """Commands (owner only):
 /stats - feeds, posts, uploads, failures, storage
 /status - recent download/upload jobs
 /status <id> - details for a post ID or job ID
-/redo <id> - rebuild queue for a feed's history (skips uploaded items)
-/redo <id> --force - explicitly re-download and re-upload everything for the feed
+/redo <id> - choose what to redo: failed/blocked only, all posts, or videos only (buttons)
+/redo <id> missing|all|videos - same choices as text; --force = all
 /proxy - list saved proxies (Telegram/dashboard/MongoDB + file pool)
 /addproxy <scheme://[user:pass@]host:port> [more] - save proxy/proxies (socks5/http/https)
 /delproxy <proxy-url> - remove a saved proxy
@@ -37,9 +42,37 @@ HELP_TEXT = """Commands (owner only):
 /restart - gracefully checkpoint and restart workers"""
 
 
+class RichReply(str):
+    """A reply string that may carry an inline keyboard (``markup``).
+
+    Being a ``str`` subclass keeps every existing ``== "pong"`` / ``in`` check working;
+    main.py sends ``markup`` via sendMessage when present, otherwise plain text as before.
+    """
+
+    def __new__(cls, text: str, markup: dict[str, Any] | None = None) -> "RichReply":
+        obj = super().__new__(cls, text)
+        obj.markup = markup
+        return obj
+
+
+def _status_markup() -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "status:refresh"}]]}
+
+
+def _redo_markup(feed_id: Any) -> dict[str, Any]:
+    return {"inline_keyboard": [
+        [{"text": "🔁 Failed/blocked only", "callback_data": f"redo:{feed_id}:missing"}],
+        [{"text": "📤 All latest posts", "callback_data": f"redo:{feed_id}:all"}],
+        [{"text": "🎬 Videos only", "callback_data": f"redo:{feed_id}:videos"}],
+    ]}
+
+
+REDO_SCOPES = ("missing", "all", "videos")
+
+
 class Supervisor(Protocol):
     async def restart_workers(self) -> None: ...
-    def start_redo(self, feed: dict[str, Any], force: bool) -> None: ...
+    def start_redo(self, feed: dict[str, Any], force: bool = False, scope: str = "missing") -> None: ...
 
 
 @dataclass
@@ -149,6 +182,62 @@ class CommandRouter:
             out.append(f"removed #{raw} uid {feed['uid']} (cancelled {cancelled} pending jobs)")
         return "\n".join(out)
 
+    async def handle_callback_query(self, query: dict[str, Any]) -> None:
+        """Inline-button presses: /status Refresh and /redo scope choices. Owner-only.
+
+        Edits the original message in place (the status message stays in chat with its
+        buttons) and answers the callback with a toast. Never raises.
+        """
+        tg = self.ctx.tg
+        qid = query.get("id")
+        data = str(query.get("data") or "")
+        sender = (query.get("from") or {}).get("id")
+        if not (isinstance(sender, int) and sender == self.ctx.owner_user_id):
+            log.warning("denied callback from non-owner user id %s", sender)
+            if tg is not None and qid:
+                try:
+                    await tg.answer_callback_query(qid, "Not authorized")
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        message = query.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        message_id = message.get("message_id")
+        toast = "Done"
+        try:
+            if data == "status:refresh":
+                rows = self.ctx.store.recent_jobs(limit=20)
+                text = _status_overview(self.ctx.store, rows) if rows else "No jobs yet."
+                if tg is not None and chat_id is not None and message_id is not None:
+                    await tg.edit_message_text(chat_id, int(message_id), text,
+                                               reply_markup=_status_markup())
+                toast = "Updated ✅"
+            elif data.startswith("redo:"):
+                parts = data.split(":")
+                if len(parts) != 3 or parts[2] not in REDO_SCOPES:
+                    raise ValueError("bad redo scope")
+                feed = self.ctx.store.get_feed(int(parts[1]))
+                if feed is None:
+                    raise ValueError("no such feed")
+                if self.ctx.supervisor is None:
+                    raise ValueError("worker supervisor unavailable")
+                self.ctx.supervisor.start_redo(feed, scope=parts[2])
+                text = _redo_started_text(feed, parts[2])
+                if tg is not None and chat_id is not None and message_id is not None:
+                    await tg.edit_message_text(chat_id, int(message_id), text)
+                toast = "Redo started 🔁"
+            else:
+                toast = "Unknown button"
+        except Exception as exc:  # noqa: BLE001 - e.g. Telegram "message is not modified"
+            log.warning("callback %r failed: %s", data[:40], type(exc).__name__)
+            toast = "Already up to date" if "not modified" in str(exc).lower() else "Something went wrong"
+        finally:
+            if tg is not None and qid:
+                try:
+                    await tg.answer_callback_query(qid, toast)
+                except Exception:  # noqa: BLE001
+                    pass
+
     async def cmd_about(self, _m: dict[str, Any], _a: list[str]) -> str:
         return (f"Weibo → Telegram monitor\nVersion: {APP_VERSION}\nOwner ID: {self.ctx.owner_user_id}\n"
                 f"Bot API upload limit: 50 MB\nLarge-file backend: {self.ctx.large_file_backend}")
@@ -165,7 +254,7 @@ class CommandRouter:
             rows = self.ctx.store.recent_jobs(limit=20)
             if not rows:
                 return "No jobs yet."
-            return _status_overview(self.ctx.store, rows)
+            return RichReply(_status_overview(self.ctx.store, rows), markup=_status_markup())
         if len(args) != 1:
             return "Usage: /status [id]"
         key = args[0]
@@ -179,19 +268,32 @@ class CommandRouter:
             return f"No jobs for post {key}."
         return "\n\n".join(_job_detail(j) for j in jobs)[:REPLY_LIMIT]
 
-    async def cmd_redo(self, _m: dict[str, Any], args: list[str]) -> str:
+    async def cmd_redo(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:
         force = "--force" in args
         rest = [a for a in args if a != "--force"]
+        scope = None
+        if rest and rest[-1] in REDO_SCOPES:
+            scope = rest.pop()
         if len(rest) != 1 or not rest[0].isdigit():
-            return "Usage: /redo <feed-id> [--force]"
+            return "Usage: /redo <feed-id> [missing|all|videos] [--force]"
         feed = self.ctx.store.get_feed(int(rest[0]))
         if feed is None:
             return f"No feed #{rest[0]}."
         if self.ctx.supervisor is None:
             return "Worker supervisor unavailable."
-        self.ctx.supervisor.start_redo(feed, force)
-        mode = "FORCE: re-sending everything for this feed" if force else "resuming missing/failed work; uploaded items are skipped"
-        return f"Redo started for feed #{feed['feed_id']} (uid {feed['uid']}). {mode}. You'll get the result in the logs."
+        if scope is None:
+            scope = "all" if force else None
+        if scope is None:
+            # Ask first: buttons (🔁 failed only / 📤 all / 🎬 videos only), text fallback below.
+            prompt = (
+                f"Redo feed #{feed['feed_id']} (uid {feed['uid']}) — what should I redo?\n"
+                "🔁 Failed/blocked/missing only (uploaded items are skipped)\n"
+                "📤 All latest posts (re-sends everything; duplicates expected)\n"
+                "🎬 Videos only (re-upload videos; text/images untouched)\n"
+                "Tap a button, or use /redo <id> missing|all|videos.")
+            return RichReply(prompt, markup=_redo_markup(feed["feed_id"]))
+        self.ctx.supervisor.start_redo(feed, scope=scope)
+        return _redo_started_text(feed, scope)
 
     async def cmd_restart(self, _m: dict[str, Any], _a: list[str]) -> str:
         if self.ctx.supervisor is None:
@@ -413,8 +515,102 @@ def _post_preview(store: Any, uid: Any, post_id: Any) -> str:
     return weibo.truncate_plain(text, 48) if text else ""
 
 
+def _redo_started_text(feed: dict[str, Any], scope: str) -> str:
+    mode = {"missing": "resuming missing/failed work; uploaded items are skipped",
+            "all": "FORCE: re-sending everything for this feed",
+            "videos": "re-uploading videos only; text/images untouched"}.get(scope, scope)
+    return (f"Redo started for feed #{feed['feed_id']} (uid {feed['uid']}). {mode}. "
+            "You'll get the result in the logs.")
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    """Leech-style elapsed: 45s / 11m39s / 2h05m / 1d3h."""
+    try:
+        s = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    if s < 86400:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600}h"
+
+
+def _job_elapsed(j: dict[str, Any]) -> str:
+    import datetime as _dt
+    end = j.get("uploaded_at") or j.get("updated_at") or j.get("created_at")
+    start = j.get("created_at") or j.get("updated_at")
+    if not isinstance(end, _dt.datetime) or not isinstance(start, _dt.datetime):
+        return ""
+    delta = (end - start).total_seconds()
+    if j.get("status") not in ("done", "failed", "blocked"):
+        delta = (_dt.datetime.now(end.tzinfo) - start).total_seconds()
+    return _fmt_elapsed(delta) if delta >= 0 else ""
+
+
+def _progress_line(j: dict[str, Any]) -> str:
+    """Leech-bot style bar: [●●●●●○○○○○] 42% (real % where known, else by status)."""
+    status = str(j.get("status") or "?")
+    pct: float | None = None
+    if status == "done":
+        pct = 1.0
+    elif str(j.get("kind") or "") == "images":
+        total = len(j.get("image_urls") or [])
+        if total:
+            pct = min(1.0, int(j.get("sent_images") or 0) / total)
+    elif str(j.get("kind") or "") == "text":
+        total = int(j.get("total_chunks") or 0)
+        if total:
+            pct = min(1.0, int(j.get("sent_chunks") or 0) / total)
+    label_words = {"queued": "Queued", "running": "Working", "downloaded": "Downloaded",
+                   "uploading": "Upload", "failed": "Failed", "blocked": "Blocked", "done": "Done"}
+    if pct is None:
+        filled = 5 if status in ("running", "downloaded", "uploading") else 0
+        bar = "●" * filled + "○" * (10 - filled)
+        return f"[{bar}] {label_words.get(status, status)}"
+    filled = int(round(pct * 10))
+    bar = "●" * filled + "○" * (10 - filled)
+    return f"[{bar}] {pct * 100:.0f}%"
+
+
+def _bot_stats_line() -> str:
+    """BOT STATS footer like leech bots: CPU/RAM/FREE/UP (stdlib only, best-effort)."""
+    fields: list[str] = []
+    try:
+        with open("/proc/loadavg", encoding="utf-8") as fh:
+            load1 = float(fh.read().split()[0])
+        fields.append(f"CPU: {load1 / (os.cpu_count() or 1) * 100:.1f}%")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    info[parts[0].rstrip(":")] = int(parts[1])
+        total, avail = info.get("MemTotal"), info.get("MemAvailable")
+        if total and avail is not None:
+            fields.append(f"RAM: {(total - avail) / total * 100:.1f}%")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        free = shutil.disk_usage(".").free
+        fields.append(f"FREE: {_fmt_bytes(free)}")
+    except Exception:  # noqa: BLE001
+        pass
+    fields.append(f"UP: {_fmt_elapsed(time.monotonic() - _PROCESS_STARTED)}")
+    return " · ".join(fields)
+
+
 def _status_overview(store: Any, rows: list[dict[str, Any]]) -> str:
-    """Leech-bot-style status: emoji summary header, then jobs grouped by post."""
+    """Leech-bot-style status (POC): numbered tasks with progress bars + BOT STATS footer.
+
+    Active work first, then queued, problems, and recent finishes. The message carries a
+    persistent 🔄 Refresh button (see _status_markup) that edits this same message.
+    """
     try:
         counts = (store.stats() or {}).get("jobs") or {}
     except Exception:  # noqa: BLE001
@@ -422,15 +618,31 @@ def _status_overview(store: Any, rows: list[dict[str, Any]]) -> str:
     order = ["done", "queued", "running", "downloaded", "uploading", "failed", "blocked"]
     summary = " \u00b7 ".join(f"{STATUS_EMOJI[s]} {counts.get(s, 0)} {s}" for s in order if counts.get(s, 0))
     lines = [f"\U0001f4ca Tasks \u2014 {summary}" if summary else "\U0001f4ca Latest tasks:"]
-    groups: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
-    for r in rows:
-        groups.setdefault((r.get("uid"), r.get("post_id")), []).append(r)
-    for (uid, post_id), jobs in groups.items():
-        preview = _post_preview(store, uid, post_id)
-        head = f"\U0001f4c1 Post \u2026{str(post_id)[-6:]}"
-        lines.append(head + (f" \u2014 {preview}" if preview else ""))
-        lines += [f"  {_job_line(j)}" for j in jobs]
-    lines.append("\nDetail: /status <post-id> or /status <job-id>")
+    priority = {"running": 0, "uploading": 0, "downloaded": 0, "queued": 1,
+                "blocked": 2, "failed": 2, "done": 3}
+    ordered = sorted(rows, key=lambda r: priority.get(str(r.get("status") or ""), 4))
+    preview_cache: dict[tuple[Any, Any], str] = {}
+    shown = 0
+    for j in ordered:
+        if shown >= 8:
+            lines.append(f"\u2026 +{len(ordered) - shown} more (use /status <post-id> for detail)")
+            break
+        shown += 1
+        key = (j.get("uid"), j.get("post_id"))
+        if key not in preview_cache:
+            preview_cache[key] = _post_preview(store, j.get("uid"), j.get("post_id"))
+        title = preview_cache[key] or f"Post \u2026{str(j.get('post_id'))[-6:]}"
+        lines.append(f"{shown}. {title}")
+        lines.append(f"   {_progress_line(j)}")
+        lines.append(f"   {_job_line(j)}")
+        elapsed = _job_elapsed(j)
+        if elapsed:
+            lines.append(f"   Past: {elapsed}")
+    stats = _bot_stats_line()
+    if stats:
+        lines.append("\u2570\u2500 BOT STATS")
+        lines.append(f"   {stats}")
+    lines.append("\nDetail: /status <post-id> or /status <job-id> \u00b7 press \U0001f504 Refresh to update here")
     return "\n".join(lines)[:REPLY_LIMIT]
 
 
