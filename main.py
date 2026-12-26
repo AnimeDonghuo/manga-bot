@@ -48,7 +48,8 @@ class App:
         self.db = self.client[settings.mongo_db]
         self.store = Store(self.db)
         self.blobs = GridFSBlobStore(self.db)
-        self.selector = ProxySelector(settings.proxy_pool_file)
+        # File pool (verified proxies) + MongoDB proxies saved via Telegram/dashboard.
+        self.selector = ProxySelector(settings.proxy_pool_file, extra=self.store.list_proxies)
         self.tasks: list[asyncio.Task] = []
         self.worker: Worker | None = None
         self.worker_ids: list[str] = []
@@ -78,7 +79,8 @@ class App:
             self._mtproto = None
             self._uploader = bot_api  # files over 50 MB are then recorded as blocked
         self.router = CommandRouter(Context(store=self.store, tg=self.tg, supervisor=self, owner_user_id=self.s.owner_user_id,
-                                            large_file_backend=self.s.large_file_backend))
+                                            large_file_backend=self.s.large_file_backend,
+                                            weibo_cookie=getattr(self.s, "weibo_cookie", "") or ""))
         self._start_worker_generation()
         self.tasks.append(asyncio.create_task(self._telegram_loop(), name="telegram"))
         self.tasks.append(asyncio.create_task(self._poll_loop(), name="poller"))

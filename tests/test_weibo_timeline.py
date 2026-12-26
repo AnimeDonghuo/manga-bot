@@ -70,8 +70,11 @@ def test_list_posts_establishes_session_then_paginates_and_keeps_text_exact():
     assert [p.post_id for p in posts] == ["5379987788267776", "5379000000000001", "5379000000000000"]
     assert posts[0].text_raw == "正文 raw  \n#tag# 🎬"       # not the cleaned `text` field
     assert posts[0].kind == "video" and posts[1].kind == "image" and posts[2].kind == "text"
-    # session first (profile, genvisitor, visitor), then the API pages
-    assert mock.calls[:3] == ["GET m.weibo.cn/u/7453780346", "POST passport.weibo.com/visitor/genvisitor",
+    # session first (profile, mobile genvisitor2 [404 in this mock], legacy genvisitor+visitor),
+    # then the API pages
+    assert mock.calls[:4] == ["GET m.weibo.cn/u/7453780346",
+                              "POST visitor.passport.weibo.cn/visitor/genvisitor2",
+                              "POST passport.weibo.com/visitor/genvisitor",
                               "GET passport.weibo.com/visitor/visitor"]
     assert mock.calls.count("GET m.weibo.cn/api/container/getIndex") == 2
 
@@ -273,3 +276,101 @@ def test_visitor_flow_ua_matches_fingerprint_chrome_version():
     import urllib.parse
 
     assert "Chrome/120" in ua and "Chrome120,0,0,0" in urllib.parse.unquote_plus(body)
+
+
+def test_mobile_genvisitor2_mint_unlocks_latest_page_without_login():
+    """Current visitor tier: genvisitor2 (mobile realm) -> SUB/SUBP -> crossdomain -> page 1 works."""
+    calls = []
+
+    def handler(request):
+        host, path = request.url.host, request.url.path
+        calls.append(f"{request.method} {host}{path}")
+        if host == "m.weibo.cn" and path.startswith("/u/"):
+            return httpx.Response(200, text="<html>profile shell</html>",
+                                  headers={"set-cookie": "XSRF-TOKEN=abc; Path=/"})
+        if host == "visitor.passport.weibo.cn" and path == "/visitor/genvisitor2":
+            assert request.method == "POST"
+            body = ('visitor_gray_callback({"retcode":20000000,"data":'
+                    '{"sub":"_2A25gen2","subp":"003gen2"}})')
+            return httpx.Response(200, text=body)
+        if host == "visitor.passport.weibo.cn" and path == "/visitor/visitor":
+            assert request.url.params.get("a") == "crossdomain"
+            assert request.url.params.get("s") == "_2A25gen2"
+            return httpx.Response(200, text="cross_domain()")
+        if host == "passport.weibo.com":
+            raise AssertionError("legacy v1 flow must not run when genvisitor2 succeeded")
+        if host == "m.weibo.cn" and path == "/api/container/getIndex":
+            assert "SUB=_2A25gen2" in request.headers.get("cookie", "")
+            return httpx.Response(200, json=PAGE1)
+        return httpx.Response(404)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1)
+    posts = _run(go())
+    assert [p.post_id for p in posts] == ["5379987788267776", "5379000000000001"]
+    assert calls[0] == "GET m.weibo.cn/u/7453780346"
+    assert "POST visitor.passport.weibo.cn/visitor/genvisitor2" in calls
+
+
+def test_visitor_challenge_js_cookies_are_harvested():
+    """Profile 302 -> visitor JS page sets document.cookie + bounces back; httpx must emulate it."""
+    state = {"profile_hits": 0}
+    calls = []
+
+    def handler(request):
+        host, path = request.url.host, request.url.path
+        calls.append(f"{request.method} {host}{path}")
+        if host == "m.weibo.cn" and path == "/u/7453780346":
+            state["profile_hits"] += 1
+            if state["profile_hits"] == 1:
+                return httpx.Response(302, headers={
+                    "location": "https://visitor.passport.weibo.cn/visitor/visitor?entry=sinawap&a=enter"})
+            return httpx.Response(200, text="<html>profile</html>",
+                                  headers={"set-cookie": "XSRF-TOKEN=abc; Path=/"})
+        if host == "visitor.passport.weibo.cn" and path == "/visitor/visitor":
+            html = ('<script>document.cookie="SUB=_2A25jsmint; path=/; domain=.weibo.cn";'
+                    'document.cookie="SUBP=003jsmint; path=/; domain=.weibo.cn";'
+                    'location.href="https://m.weibo.cn/u/7453780346";</script>')
+            return httpx.Response(200, text=html)
+        if host == "m.weibo.cn" and path == "/api/container/getIndex":
+            assert "SUB=_2A25jsmint" in request.headers.get("cookie", "")
+            return httpx.Response(200, json=PAGE1)
+        return httpx.Response(404)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1)
+    posts = _run(go())
+    assert len(posts) == 2
+    assert state["profile_hits"] == 2  # bounced back to the profile like a browser
+    assert not any("genvisitor" in c or "passport.weibo.com" in c for c in calls)
+
+
+def test_guest_second_page_wall_returns_latest_page_instead_of_failing():
+    """Visitor tier serves page 1 only: a walled page 2 must not lose the latest posts."""
+    mock = MockWeibo()
+    orig = mock.handler
+
+    def handler(request):
+        if request.url.path == "/api/container/getIndex" and request.url.params.get("since_id") == "PAGE2TOKEN":
+            return httpx.Response(200, json={"ok": -100, "msg": ""})
+        return orig(request)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=5)
+    posts = _run(go())
+    assert [p.post_id for p in posts] == ["5379987788267776", "5379000000000001"]
+
+
+def test_guest_error_hint_mentions_proxy_and_cookie():
+    mock = MockWeibo(visitor_works=False)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock.handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1)
+    with pytest.raises(weibo.WeiboApiError) as exc:
+        _run(go())
+    msg = str(exc.value)
+    assert "/addproxy" in msg and "WEIBO_COOKIE" in msg

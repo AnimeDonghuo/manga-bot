@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from aiohttp import web
 
+from proxy_pool import ProxyFormatError, normalize_proxy, redact_proxy
 from redact import redact
 from store import utcnow
 
@@ -26,6 +27,28 @@ def _check_basic(request: web.Request, password: str) -> bool:
     except (ValueError, UnicodeDecodeError):
         return False
     return hmac.compare_digest(user, DASHBOARD_USER) and hmac.compare_digest(pwd, password)
+
+PROXY_SCRIPT = """<script>
+function proxyMsg(t){var el=document.getElementById('proxyMsg'); if(el){el.textContent=t;}}
+async function addProxies(){
+  var text=document.getElementById('proxyText').value;
+  var files=document.getElementById('proxyFile').files;
+  if(files.length){ text=await files[0].text(); }
+  if(!text.trim()){proxyMsg('Paste proxy URLs or choose a .txt file first.');return;}
+  try{
+    var r=await fetch('/dashboard/proxies',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:text})});
+    var data=await r.json().catch(function(){return {};});
+    if(!r.ok){proxyMsg('Failed ('+r.status+'): '+(data.error||'session expired? reload and log in again'));return;}
+    proxyMsg('Added '+data.added+', already present '+data.skipped+', invalid '+(data.invalid?data.invalid.length:0)+'. Reloading…');
+    setTimeout(function(){location.reload();},700);
+  }catch(e){proxyMsg('Request failed: '+e);}
+}
+async function delProxy(masked){
+  if(!confirm('Remove proxy '+masked+'?')){return;}
+  var r=await fetch('/dashboard/proxies?url='+encodeURIComponent(masked),{method:'DELETE'});
+  if(r.ok){location.reload();}else{proxyMsg('Remove failed ('+r.status+')');}
+}
+</script>"""
 
 
 def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[], list[str]]) -> web.Application:
@@ -65,10 +88,101 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
             return await dashboard(request)
         return web.json_response({"status": "ok", "dashboard": "owner login required"})
 
+    async def proxies_api(request: web.Request) -> web.Response:
+        """Owner-only proxy management (same Basic auth as the dashboard).
+
+        GET    /dashboard/proxies            -> masked list (credentials never returned)
+        POST   /dashboard/proxies            -> JSON {url|proxies[]|text}, form fields
+                                                (proxies/proxy/text/file), or raw text body,
+                                                one proxy URL per line (upload a .txt file)
+        DELETE /dashboard/proxies?url=<full-or-masked-url>
+        """
+        if not dashboard_password:
+            return web.json_response({"error": "Dashboard disabled: set DASHBOARD_PASSWORD."}, status=503)
+        if not _check_basic(request, dashboard_password):
+            return web.json_response({"error": "Authentication required"}, status=401,
+                                     headers={"WWW-Authenticate": 'Basic realm="owner"'})
+        if not hasattr(store, "list_proxies"):
+            return web.json_response({"error": "Proxy storage unavailable."}, status=503)
+
+        def docs() -> list[dict[str, Any]]:
+            if hasattr(store, "list_proxy_docs"):
+                return store.list_proxy_docs()
+            return [{"url": u} for u in store.list_proxies()]
+
+        if request.method == "GET":
+            current = docs()
+            return web.json_response({"count": len(current),
+                                      "proxies": [redact_proxy(d["url"]) for d in current]})
+        if request.method == "DELETE":
+            raw = request.query.get("url", "")
+            if not raw and request.content_type == "application/json":
+                try:
+                    raw = str((await request.json()).get("url") or "")
+                except Exception:  # noqa: BLE001
+                    raw = ""
+            target = next((d["url"] for d in docs() if d["url"] == raw or redact_proxy(d["url"]) == raw), None)
+            if target is None or not store.remove_proxy(target):
+                return web.json_response({"error": "No such saved proxy."}, status=404)
+            return web.json_response({"removed": redact_proxy(target)})
+        # POST
+        lines: list[str] = []
+        ct = request.content_type or ""
+        try:
+            if ct == "application/json":
+                data = await request.json()
+                if isinstance(data, dict):
+                    if isinstance(data.get("proxies"), list):
+                        lines = [str(x) for x in data["proxies"]]
+                    elif data.get("url"):
+                        lines = [str(data["url"])]
+                    elif data.get("text"):
+                        lines = str(data["text"]).splitlines()
+            elif ct in ("multipart/form-data", "application/x-www-form-urlencoded"):
+                form = await request.post()
+                for key in ("proxies", "proxy", "text", "file"):
+                    value = form.get(key)
+                    if value is None:
+                        continue
+                    fileobj = getattr(value, "file", None)
+                    if fileobj is not None:  # uploaded .txt file part
+                        raw_bytes = fileobj.read()
+                        if asyncio.iscoroutine(raw_bytes):
+                            raw_bytes = await raw_bytes
+                        lines += raw_bytes.decode("utf-8", "replace").splitlines()
+                    elif isinstance(value, str):
+                        lines += value.splitlines()
+            else:
+                lines = (await request.read()).decode("utf-8", "replace").splitlines()
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": f"Could not parse request: {type(exc).__name__}"}, status=400)
+        valid: list[str] = []
+        invalid: list[dict[str, str]] = []
+        for line in lines[:500]:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            try:
+                valid.append(normalize_proxy(s))
+            except ProxyFormatError as exc:
+                invalid.append({"value": redact_proxy(s), "error": str(exc)})
+        if hasattr(store, "add_proxies"):
+            added, skipped = store.add_proxies(valid, source="dashboard")
+        else:
+            added = sum(1 for u in valid if store.add_proxy(u, source="dashboard"))
+            skipped = len(valid) - added
+        current = docs()
+        return web.json_response({"added": added, "skipped": skipped, "invalid": invalid,
+                                  "count": len(current),
+                                  "proxies": [redact_proxy(d["url"]) for d in current]})
+
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/readyz", readyz)
     app.router.add_get("/", root)
     app.router.add_get("/dashboard", dashboard)
+    app.router.add_get("/dashboard/proxies", proxies_api)
+    app.router.add_post("/dashboard/proxies", proxies_api)
+    app.router.add_delete("/dashboard/proxies", proxies_api)
     return app
 
 
@@ -88,6 +202,10 @@ def render_dashboard(store: Any) -> str:
     upload_rows = rows(uploads, lambda j: [_e(j["_id"]), _e(j.get("label")), _e(j.get("size_bytes")), _e(j.get("tg_message_id")), _e(j.get("uploaded_at"))])
     error_rows = rows(errors, lambda j: [_e(j["_id"]), _e(j["status"]), _e(j.get("error"))])
     up = "".join(f"<li>{_e(k)}: {_e(v['count'])} files, {v['bytes'] / 1048576:.1f} MB</li>" for k, v in s["uploads"].items())
+    proxy_docs = store.list_proxy_docs() if hasattr(store, "list_proxy_docs") else []
+    proxy_rows = "".join(
+        f'<li>{_e(redact_proxy(d["url"]))} <button type="button" data-proxy="{_e(redact_proxy(d["url"]))}" '
+        f'onclick="delProxy(this.dataset.proxy)">remove</button></li>' for d in proxy_docs)
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>Weibo → Telegram dashboard</title>
 <style>body{{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}}
 table{{border-collapse:collapse;width:100%;margin-bottom:24px;background:#fff}}
@@ -96,9 +214,16 @@ h2{{margin-top:28px}}</style></head><body>
 <h1>Weibo → Telegram</h1>
 <p>Feeds: <b>{_e(s['feeds'])}</b> · Posts: <b>{_e(s['posts'])}</b> · Failed: <b>{_e(s['failed'])}</b> · Blocked: <b>{_e(s['blocked'])}</b></p>
 <p>Jobs by status: {_e(s['jobs'])}</p>
+<h2>Proxies</h2>
+<p>Saved proxies are tried automatically when the direct Weibo connection fails (datacenter IPs like Koyeb's get walled).
+You can also add them from Telegram with <code>/addproxy</code>. Passwords are masked below; proxies are stored in MongoDB.</p>
+<ul>{proxy_rows or '<li>none saved</li>'}</ul>
+<p><textarea id="proxyText" rows="4" cols="70" placeholder="socks5://user:pass@host:port (one per line)"></textarea></p>
+<p><input type="file" id="proxyFile" accept=".txt,text/plain"> <button type="button" onclick="addProxies()">Add proxies</button></p>
+<p id="proxyMsg"></p>
 <h2>Uploads</h2><ul>{up or '<li>none</li>'}</ul>
 <h2>Feeds</h2><table><tr><th>ID</th><th>UID</th><th>Last post</th><th>Last checked</th><th>Last error</th></tr>{feed_rows}</table>
 <h2>Queue / in progress</h2><table><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Label</th></tr>{queue_rows}</table>
 <h2>Recent channel uploads</h2><table><tr><th>Job</th><th>Label</th><th>Bytes</th><th>Message ID</th><th>Uploaded</th></tr>{upload_rows}</table>
 <h2>Errors</h2><table><tr><th>Job</th><th>Status</th><th>Error</th></tr>{error_rows}</table>
-</body></html>"""
+{PROXY_SCRIPT}\n</body></html>"""

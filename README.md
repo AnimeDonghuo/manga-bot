@@ -14,8 +14,8 @@ State lives in MongoDB (metadata + GridFS media), so restarts and redeploys do n
 | `worker.py` | Pipeline: baseline polling, text/image/video jobs, GridFS durable copies, upload limits |
 | `telegram_api.py` | Bot API client: FloodWait/retries, token redaction, explicit 50 MB guard |
 | `bot.py` | Owner-only commands (every command checks `OWNER_USER_ID`) |
-| `web.py` | `/healthz`, `/readyz`, owner-authenticated `/dashboard` |
-| `proxy_pool.py` | `python proxy_pool.py check --proxy-file proxies.txt` (saves only verified proxies, mode 600) |
+| `web.py` | `/healthz`, `/readyz`, owner-authenticated `/dashboard` + `/dashboard/proxies` API/UI |
+| `proxy_pool.py` | Proxy pool: `python proxy_pool.py check --proxy-file proxies.txt` (verified only, mode 600); selector also uses MongoDB-saved proxies |
 | `mtproto_uploader.py` | Large-file MTProto path (cbgram), in-memory session |
 | `tests/` | 95 offline tests. Run with `FFPROBE_PATH=<ffprobe> pytest tests/` (media tests need ffmpeg and ffprobe) |
 
@@ -23,16 +23,22 @@ State lives in MongoDB (metadata + GridFS media), so restarts and redeploys do n
 
 Required: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`, `OWNER_USER_ID`, `MONGODB_URI`, `MONGODB_DB`.
 Optional: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (needed for MTProto large-file uploads),
-`WEIBO_COOKIE` (logged-in Weibo cookie, must contain `SUB=...` — effectively required to monitor feeds, see below),
+`WEIBO_COOKIE` (logged-in Weibo cookie, must contain `SUB=...` — optional for monitoring the latest posts, required for deep history, see below),
 `WEIBO_PROXY_FILE` (default `proxies.txt`), `WEIBO_PROXY_POOL` (default `proxy_pool.json`), `PORT` (default 8080),
 `DASHBOARD_PASSWORD` (enables the dashboard; user is `owner`), `LARGE_FILE_BACKEND` (`none` by default),
 `POLL_INTERVAL_SECONDS` (default 300), `DOWNLOAD_DIR`, `FFMPEG_PATH`, `FFPROBE_PATH`.
 
-## Weibo login cookie (required for monitoring)
+## Guest access vs. logged-in cookie (which do you need?)
 
-Timeline listing (`m.weibo.cn/api/container/getIndex`) rejects anonymous/guest sessions with
-`ok=-100` ("no timeline data") — the guest visitor handshake alone no longer opens timelines.
-Set `WEIBO_COOKIE` to the full `Cookie:` header from a logged-in browser session:
+The current Weibo **visitor tier** (`genvisitor2` guest session, no account) serves the **latest
+timeline page** — newest posts with text, images and video. That is all polling needs, so monitoring
+works guest-only **as long as your server IP is not flagged**. Deeper pages (scrolling history,
+`/redo` backfill) are login-gated for guests; in guest mode `/redo` gracefully returns the latest
+posts it can see instead of erroring. On a flagged **datacenter IP** (e.g. Koyeb) even page 1 may be
+walled (`ok=-100`) — that is an IP reputation problem, not a login problem: use a proxy (below).
+
+So: no Weibo account? Run guest + (if needed) a clean proxy. Want full history and maximum
+reliability? Set `WEIBO_COOKIE` to the full `Cookie:` header from a logged-in browser session:
 
 1. Log in to Weibo in a browser (a small/secondary account is enough) and open `https://m.weibo.cn/u/<any-uid>`.
 2. DevTools (F12) → **Network** → reload → click the `getIndex` request (XHR/fetch, not the `OPTIONS` preflight).
@@ -42,13 +48,28 @@ Set `WEIBO_COOKIE` to the full `Cookie:` header from a logged-in browser session
 
 The cookie is sent as-is to `m.weibo.cn` (primary) and `weibo.com/ajax/statuses/mymblog` (fallback),
 and to yt-dlp for video extraction. If a feed shows `last_error` mentioning `WEIBO_COOKIE`/`ok=-100`,
-the cookie has expired — repeat the steps above (typically every few weeks/months). Without it, the
-bot still starts and health checks pass, but polling fails and nothing reaches Telegram.
+the cookie has expired — repeat the steps above (typically every few weeks/months).
 `proxy_pool.py check` uses the same `WEIBO_COOKIE` from the environment.
+
+## Proxies (Telegram bot or dashboard UI)
+
+Proxies are tried automatically, in order, only after the direct connection fails:
+direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved proxies either way:
+
+- **Telegram:** `/addproxy <scheme://[user:pass@]host:port> [more]`, `/proxy` to list (passwords masked),
+  `/delproxy <proxy-url>` to remove, `/checkproxy <proxy-url>` to live-test one in the background
+  (latest-post API + video bytes; a passing proxy is auto-saved).
+- **Dashboard:** open `/dashboard` (owner login), **Proxies** section — paste URLs (one per line)
+  or upload a `.txt` file with the file picker, then **Add proxies**; remove with the per-row button.
+  API equivalents: `GET/POST/DELETE /dashboard/proxies` (same owner Basic auth; POST accepts JSON
+  `{text|url|proxies[]}`, form fields, an uploaded file part, or a raw text body). Credentials are
+  never returned by the API/UI (masked), and saved proxies live in MongoDB so they survive redeploys.
+- **CLI (offline):** `python proxy_pool.py check --proxy-file proxies.txt` still verifies a list and
+  saves only working ones to `proxy_pool.json` (mode 600).
 
 ## Commands (owner only)
 
-`/start /help /ping /rss /addrss <uid-or-url>... /remrss <id>... /about /stats /status [id] /redo <feed-id> [--force] /restart`
+`/start /help /ping /rss /addrss <uid-or-url>... /remrss <id>... /about /stats /status [id] /redo <feed-id> [--force] /proxy /addproxy <proxy>... /delproxy <proxy> /checkproxy <proxy> /restart`
 
 - `/redo` pages through history, enqueues missing work and resumes failed/blocked jobs. Uploaded items are skipped.
   `--force` explicitly re-sends everything for that feed (duplicates in the channel are expected in that case).

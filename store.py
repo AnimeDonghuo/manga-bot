@@ -37,6 +37,7 @@ class Store:
         self.feeds = db["feeds"]
         self.posts = db["posts"]
         self.jobs = db["jobs"]
+        self.proxies = db["proxies"]
         self.state = db["state"]
         self.counters = db["counters"]
 
@@ -49,6 +50,7 @@ class Store:
         self.jobs.create_index([("uid", ASCENDING), ("post_id", ASCENDING)])
         self.jobs.create_index([("status", ASCENDING), ("uploaded_at", DESCENDING)])
         self.jobs.create_index([("tg_message_id", ASCENDING)], sparse=True)
+        self.proxies.create_index([("url", ASCENDING)], unique=True)
 
     # ------------------------------------------------------------- feeds
     def _next_feed_id(self) -> int:
@@ -221,6 +223,37 @@ class Store:
         return {"feeds": self.feeds.count_documents({}), "posts": self.posts.count_documents({}),
                 "jobs": jobs, "uploads": uploads,
                 "failed": jobs.get(FAILED, 0), "blocked": jobs.get(BLOCKED, 0)}
+
+    # ------------------------------------------------------------- proxies
+    def add_proxy(self, url: str, source: str = "telegram") -> bool:
+        """Save one proxy URL (durable in MongoDB, survives redeploys). True if newly added."""
+        try:
+            self.proxies.insert_one({"url": url, "added_at": utcnow(), "source": source})
+            return True
+        except DuplicateKeyError:
+            return False
+
+    def add_proxies(self, urls: list[str], source: str = "dashboard") -> tuple[int, int]:
+        """Save many proxies; returns (added, already_present)."""
+        added = skipped = 0
+        for url in urls:
+            if self.add_proxy(url, source=source):
+                added += 1
+            else:
+                skipped += 1
+        return added, skipped
+
+    def list_proxy_docs(self) -> list[dict[str, Any]]:
+        return list(self.proxies.find({}, sort=[("added_at", ASCENDING), ("url", ASCENDING)]))
+
+    def list_proxies(self) -> list[str]:
+        return [d["url"] for d in self.list_proxy_docs()]
+
+    def remove_proxy(self, url: str) -> bool:
+        return int(self.proxies.delete_one({"url": url}).deleted_count) > 0
+
+    def proxy_count(self) -> int:
+        return int(self.proxies.count_documents({}))
 
     # ------------------------------------------------------------- state
     def get_offset(self) -> int:

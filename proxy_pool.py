@@ -170,13 +170,35 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 class ProxySelector:
-    """Direct connection first; saved proxies only when direct access fails."""
+    """Direct connection first; saved proxies only when direct access fails.
 
-    def __init__(self, pool_file: str):
+    Saved proxies come from the verified file pool (``proxy_pool.json``) plus any extra
+    ones supplied by ``extra`` (in production: MongoDB-backed proxies added via the
+    Telegram bot or the dashboard, so they survive redeploys on ephemeral disks).
+    """
+
+    def __init__(self, pool_file: str, extra=None):
         self.pool_file = pool_file
+        self._extra = extra  # callable returning saved proxy URLs, or None
 
     def candidates(self) -> list[str | None]:
-        return [None, *load_pool(self.pool_file)]
+        out: list[str | None] = [None]
+        seen: set[str] = set()
+        pools: list[str] = []
+        try:
+            pools.extend(load_pool(self.pool_file))
+        except Exception:  # noqa: BLE001 - a broken pool file must not take polling down
+            pass
+        if self._extra is not None:
+            try:
+                pools.extend(self._extra() or [])
+            except Exception:  # noqa: BLE001 - Mongo hiccup: fall back to direct/file pool
+                pass
+        for proxy in pools:
+            if proxy and proxy not in seen:
+                seen.add(proxy)
+                out.append(proxy)
+        return out
 
 
 def main(argv: list[str] | None = None) -> int:

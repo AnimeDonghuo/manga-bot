@@ -5,12 +5,15 @@ Text is never cleaned: ``text_raw`` is stored and sent exactly as Weibo returned
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import httpx
+
+log = logging.getLogger("weibo")
 
 UID_RE = re.compile(r"\d{5,20}")
 ALLOWED_HOSTS = {"weibo.com", "www.weibo.com", "m.weibo.cn", "weibo.cn", "www.weibo.cn"}
@@ -27,6 +30,8 @@ DESKTOP_UA = (
 )
 CONTAINER_API = "https://m.weibo.cn/api/container/getIndex"
 MYMBLOG_API = "https://weibo.com/ajax/statuses/mymblog"
+# Hosts a guest visitor-challenge page may legitimately bounce the client to (JS redirect).
+VISITOR_HOSTS = {"m.weibo.cn", "weibo.cn", "visitor.passport.weibo.cn", "passport.weibo.com", "weibo.com"}
 TELEGRAM_TEXT_LIMIT_UTF16 = 4096
 
 
@@ -225,8 +230,8 @@ def parse_cookie_header(raw: str) -> dict[str, str]:
 def apply_login_cookie(client: httpx.AsyncClient, raw: str) -> bool:
     """Install a logged-in browser cookie (WEIBO_COOKIE) on the client for both Weibo hosts.
 
-    Timeline routes (m.weibo.cn container API and weibo.com mymblog) reject anonymous/guest
-    sessions with ok=-100; a real ``SUB`` from a logged-in browser session is required.
+    The guest visitor tier serves only the latest timeline page (and is rejected outright
+    from flagged IPs); a logged-in ``SUB`` is required for deeper pagination and full access.
     Returns True when a cookie was applied; raises WeiboApiError when one was supplied
     without a usable SUB so the mistake is obvious instead of a mysterious ok=-100 loop.
     """
@@ -244,13 +249,154 @@ def apply_login_cookie(client: httpx.AsyncClient, raw: str) -> bool:
     return True
 
 
-async def visitor_flow(client: httpx.AsyncClient) -> None:
-    """Weibo guest session, same exchange yt-dlp uses: genvisitor -> visitor?a=incarnate.
+_COOKIE_ATTRS = {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite",
+               "priority", "partitioned"}
 
-    The second call sets a guest SUB cookie. That opens weibo.com single-post/video routes
-    (which is all yt-dlp needs), but it does NOT reliably open timeline listing: m.weibo.cn
-    answers ok=-100 to guest sessions. Timelines need a logged-in WEIBO_COOKIE (see
-    ``apply_login_cookie``); this flow remains only as the no-cookie fallback.
+
+def _install_cookies(client: httpx.AsyncClient, cookies: dict[str, str],
+                     domains: tuple[str, ...] = (".weibo.cn", ".weibo.com")) -> bool:
+    installed = False
+    for name, value in cookies.items():
+        if not value or name.lower() in _COOKIE_ATTRS or not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
+            continue
+        for domain in domains:
+            client.cookies.set(name, value, domain=domain, path="/")
+        installed = True
+    return installed
+
+
+def _harvest_js_cookies(client: httpx.AsyncClient, body: str) -> bool:
+    """The mobile visitor-challenge page sets cookies from JavaScript (``document.cookie=...``);
+    httpx never runs JS, so harvest those assignments (and bare SUB/SUBP pairs) from the source."""
+    found: dict[str, str] = {}
+    for assignment in re.findall(r"document\.cookie\s*=\s*[\"']([^\"']+)[\"']", body or ""):
+        for name, value in parse_cookie_header(assignment).items():
+            if value and name.lower() not in _COOKIE_ATTRS:
+                found[name] = value
+    for name in ("SUB", "SUBP"):
+        if name not in found:
+            m = re.search(rf"\b{name}=([^\s;\"']+)", body or "")
+            if m:
+                found[name] = m.group(1)
+    return _install_cookies(client, found) if found else False
+
+
+def _js_redirect_url(body: str) -> str | None:
+    """First JS/meta redirect target on a Weibo host in a visitor-challenge page, if any."""
+    patterns = [
+        r"location(?:\.href)?\s*=\s*[\"']([^\"']+)[\"']",
+        r"location\.replace\(\s*[\"']([^\"']+)[\"']",
+        r"url\s*=\s*(https?://[^\s\"'<>]+)",
+    ]
+    for pat in patterns:
+        for url in re.findall(pat, body or ""):
+            host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            if host in VISITOR_HOSTS:
+                return url
+    return None
+
+
+def _has_cookie_for(client: httpx.AsyncClient, suffix: str) -> bool:
+    return any(c.name == "SUB" and c.value and (c.domain or "").lstrip(".").endswith(suffix)
+               for c in client.cookies.jar)
+
+
+def _parse_jsonp_data(text: str) -> dict[str, Any]:
+    import json as _json
+
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        return {}
+    try:
+        payload = _json.loads(m.group(0))
+    except ValueError:
+        return {}
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+async def _genvisitor2(client: httpx.AsyncClient, url: str, referer: str, ua: str,
+                       return_url: str) -> dict[str, str]:
+    """One ``genvisitor2`` mint (current visitor system, replaces the legacy genvisitor flow).
+
+    Returns SUB/SUBP from the JSONP body and/or fresh Set-Cookie values; {} on any failure.
+    """
+    before = {(c.name, c.value) for c in client.cookies.jar}
+    try:
+        resp = await client.post(url, data={"cb": "visitor_gray_callback", "tid": "", "from": "weibo",
+                                            "ver": "20250916", "webdriver": "false",
+                                            "return_url": return_url},
+                                 headers={"User-Agent": ua, "Referer": referer})
+    except httpx.HTTPError:
+        return {}
+    if resp.status_code >= 400:
+        return {}
+    out: dict[str, str] = {}
+    data = _parse_jsonp_data(resp.text)
+    for key, upper in (("sub", "SUB"), ("subp", "SUBP")):
+        if data.get(key):
+            out[upper] = str(data[key])
+    for c in client.cookies.jar:  # one-call mint may also Set-Cookie directly
+        if c.name in ("SUB", "SUBP") and c.value and (c.name, c.value) not in before:
+            out.setdefault(c.name, c.value)
+    return out
+
+
+async def _crossdomain(client: httpx.AsyncClient, visitor_url: str, sub: str, subp: str,
+                       original_url: str, ua: str) -> None:
+    """Activate a genvisitor2 pair (gallery-dl's current flow): visitor?a=crossdomain binds the
+    pair to this session/origin. Best-effort: body-installed cookies already work if this fails."""
+    import random as _random
+
+    try:
+        await client.get(visitor_url, params={"a": "crossdomain", "sp": subp, "s": sub, "from": "weibo",
+                                              "_rand": _random.random(), "url": original_url},
+                         headers={"User-Agent": ua, "Referer": original_url})
+    except httpx.HTTPError:
+        pass
+
+
+async def mobile_visitor_flow(client: httpx.AsyncClient, uid: str) -> bool:
+    """Mobile-realm guest mint via ``visitor.passport.weibo.cn/visitor/genvisitor2``.
+
+    This is the visitor tier that serves the LATEST timeline page (text/images/video of the
+    newest posts) without any account. Deeper pages are login-gated for guests (handled by
+    graceful pagination in ``_list_mobile``); a flagged IP (datacenter) may reject even page 1,
+    which is what proxies / WEIBO_COOKIE are for.
+    """
+    profile = f"https://m.weibo.cn/u/{uid}"
+    got = await _genvisitor2(client, "https://visitor.passport.weibo.cn/visitor/genvisitor2",
+                             profile, MOBILE_UA, "https://m.weibo.cn/")
+    if got.get("SUB"):
+        _install_cookies(client, got)
+    if got.get("SUB") and got.get("SUBP"):
+        await _crossdomain(client, "https://visitor.passport.weibo.cn/visitor/visitor",
+                           got["SUB"], got["SUBP"], profile, MOBILE_UA)
+    # Success means THIS mint produced a fresh SUB (a stale one from an earlier flow sitting
+    # in the jar must not suppress the legacy fallback in _refresh_guest_session).
+    return bool(got.get("SUB"))
+
+
+async def _refresh_guest_session(client: httpx.AsyncClient, uid: str) -> bool:
+    """Best-effort fresh guest session: mobile genvisitor2 first, legacy v1 flow as fallback.
+    Never raises: a failed mint must not mask the real timeline error."""
+    try:
+        if await mobile_visitor_flow(client, uid):
+            return True
+    except Exception:  # noqa: BLE001 - mint helpers already swallow HTTP errors
+        pass
+    try:
+        await visitor_flow(client)
+    except Exception:  # noqa: BLE001
+        return _has_session_cookie(client)
+    return _has_cookie_for(client, "weibo.cn")
+
+
+async def visitor_flow(client: httpx.AsyncClient) -> None:
+    """Legacy (v1) guest session, same exchange yt-dlp uses: genvisitor -> visitor?a=incarnate.
+
+    Superseded by ``genvisitor2`` for timelines (see ``mobile_visitor_flow``); kept as a
+    fallback and for the weibo.com routes (single posts / video extraction) it still serves.
     """
     import json as _json
     import random as _random
@@ -281,15 +427,35 @@ async def visitor_flow(client: httpx.AsyncClient) -> None:
 
 
 async def warm_guest(client: httpx.AsyncClient, uid: str) -> None:
-    """Visit the profile page, then establish the guest session (SUB cookie) if it is missing.
+    """Establish a guest (visitor-tier) session for the mobile timeline, best-effort.
+
+    Real browsers visiting the profile follow a JS visitor-challenge that sets SUB/SUBP and
+    bounces back to the profile; httpx does neither, so we harvest ``document.cookie``
+    assignments from the page source and follow the JS redirect ourselves (Weibo hosts only,
+    bounded hops), then fall back to the genvisitor2 mint if still no SUB for weibo.cn.
 
     Callers with a logged-in WEIBO_COOKIE skip this entirely: the profile page can redirect to a
     visitor-challenge page whose cookies must never overwrite the login SUB.
     """
-    resp = await client.get(f"https://m.weibo.cn/u/{uid}", headers={"User-Agent": MOBILE_UA})
-    resp.raise_for_status()
-    if not _has_session_cookie(client):
-        await visitor_flow(client)
+    profile = f"https://m.weibo.cn/u/{uid}"
+    try:
+        resp = await client.get(profile, headers={"User-Agent": MOBILE_UA})
+    except httpx.HTTPError:
+        resp = None
+    if resp is not None:
+        _harvest_js_cookies(client, resp.text)
+        target = _js_redirect_url(resp.text)
+        hops = 0
+        while target and hops < 2:  # bounce back like a browser (also picks up cookies the profile sets)
+            hops += 1
+            try:
+                resp = await client.get(target, headers={"User-Agent": MOBILE_UA})
+            except httpx.HTTPError:
+                break
+            _harvest_js_cookies(client, resp.text)
+            target = _js_redirect_url(resp.text)
+    if not _has_cookie_for(client, "weibo.cn"):
+        await _refresh_guest_session(client, uid)
 
 
 async def fetch_page(client: httpx.AsyncClient, uid: str, since_id: str | None = None) -> tuple[list[Post], str | None]:
@@ -351,20 +517,37 @@ async def fetch_desktop_page(client: httpx.AsyncClient, uid: str, page: int = 1,
     return posts, str(next_since) if next_since else None
 
 
+def _is_auth_wall(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (401, 403, 418, 429, 432)
+    return "ok=-100" in str(exc)
+
+
 async def _list_mobile(client: httpx.AsyncClient, uid: str, max_pages: int, logged_in: bool) -> list[Post]:
     out: list[Post] = []
     seen: set[str] = set()
     since: str | None = None
+    refreshed = False
     for _ in range(max_pages):
         try:
             posts, since = await fetch_page(client, uid, since)
-        except WeiboApiError as exc:
-            if logged_in or "ok=-100" not in str(exc) or since is not None:
+        except (WeiboApiError, httpx.HTTPStatusError) as exc:
+            if not logged_in and not out and _is_auth_wall(exc) and not refreshed:
+                # Guest session expired/never issued (or server wants a fresh one per call):
+                # mint a fresh visitor session and retry this page once.
+                # (Never done with a login cookie: a guest SUB would overwrite the login SUB.)
+                refreshed = True
+                await _refresh_guest_session(client, uid)
+                posts, since = await fetch_page(client, uid, since)
+            elif out:
+                # Visitor tier serves the latest page only; deeper pages are login-gated.
+                # Return what we have instead of failing the whole listing (polling only
+                # needs the latest page; /redo in guest mode gets the newest posts).
+                log.warning("timeline %s: further pages walled off (%s); returning %d latest posts. "
+                            "Set WEIBO_COOKIE for full history.", uid, _route_error(exc, "mobile"), len(out))
+                return out
+            else:
                 raise
-            # Guest session expired or was never issued: mint a fresh one and retry once.
-            # (Never done with a login cookie: a guest SUB would overwrite the login SUB.)
-            await visitor_flow(client)
-            posts, since = await fetch_page(client, uid, since)
         for p in posts:
             if p.post_id not in seen:
                 seen.add(p.post_id)
@@ -379,7 +562,14 @@ async def _list_desktop(client: httpx.AsyncClient, uid: str, max_pages: int) -> 
     seen: set[str] = set()
     since: str | None = None
     for page in range(1, max_pages + 1):
-        posts, since = await fetch_desktop_page(client, uid, page=page, since_id=since)
+        try:
+            posts, since = await fetch_desktop_page(client, uid, page=page, since_id=since)
+        except (WeiboApiError, httpx.HTTPStatusError) as exc:
+            if not out:
+                raise
+            log.warning("desktop timeline %s: page %d walled off (%s); returning %d posts so far.",
+                        uid, page, _route_error(exc, "desktop"), len(out))
+            return out
         for p in posts:
             if p.post_id not in seen:
                 seen.add(p.post_id)
@@ -402,9 +592,11 @@ async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1,
     With ``cookie`` (a logged-in WEIBO_COOKIE containing SUB=...) the login session is used
     as-is and the guest visitor flow is never allowed to overwrite it. The mobile container
     API is tried first; on failure the desktop mymblog route is tried with the same session.
-    Without a cookie, a guest visitor session is established (which current m.weibo.cn
-    timelines reject with ok=-100) and the desktop route is attempted before giving up with
-    an error that names the missing/expired WEIBO_COOKIE fix.
+    Without a cookie, a guest visitor-tier session is established (genvisitor2): it serves
+    the latest timeline page — all that polling needs — while deeper pages are login-gated
+    (handled gracefully: the latest posts are returned). From a flagged IP (e.g. a datacenter)
+    even page 1 may be walled; then a proxy (see /addproxy) or WEIBO_COOKIE is needed, and the
+    error message says so.
     """
     logged_in = apply_login_cookie(client, cookie) if cookie else False
     if not logged_in:
@@ -423,8 +615,9 @@ async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1,
             hint = ("WEIBO_COOKIE appears expired or invalid; copy a fresh Cookie header from a "
                     "logged-in m.weibo.cn getIndex request (see README)"
                     if logged_in else
-                    "set WEIBO_COOKIE to a logged-in browser Cookie header containing SUB=... "
-                    "(see README); guest visitor cookies no longer open timelines (ok=-100)")
+                    "guest access was rejected from this IP: add a clean proxy via /addproxy or the "
+                    "dashboard, or set WEIBO_COOKIE to a logged-in browser Cookie header containing "
+                    "SUB=... (see README)")
             raise WeiboApiError(
                 f"timeline unavailable: mobile: {_route_error(mobile_exc, 'mobile')}; "
                 f"desktop: {_route_error(desktop_exc, 'desktop')}. {hint}") from None
