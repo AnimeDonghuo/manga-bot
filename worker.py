@@ -400,10 +400,24 @@ class Worker:
             return await translator.translate_text(text, target, proxy=proxy)
 
         try:
-            return await self.with_fallback(op, f"translate post to {target}")
+            result = await self.with_fallback(op, f"translate post to {target}")
         except Exception as exc:  # noqa: BLE001
+            # Remember the failure so /about and /tra can show it (the post itself
+            # still goes out in the original language, never lost).
+            try:
+                self.d.store.set_setting(
+                    "translate_last_error",
+                    f"to {target} at {st.utcnow()}: {type(exc).__name__}: {str(exc)[:140]}")
+            except Exception:  # noqa: BLE001
+                pass
             log.warning("translation to %s failed, sending original text: %s", target, redact(exc))
             return text
+        try:
+            if self.d.store.get_setting("translate_last_error", ""):
+                self.d.store.set_setting("translate_last_error", "")
+        except Exception:  # noqa: BLE001
+            pass
+        return result
 
     async def _source_name(self, post: dict[str, Any]) -> str:
         """Monitored account's display name (translated per /tra), or "" if unknown.

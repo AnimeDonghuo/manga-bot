@@ -90,8 +90,13 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
   German, Italian, Portuguese, Russian, Japanese, Korean, or Off). The choice is remembered in
   MongoDB and applied to every new post — text posts and video-caption bodies are translated before
   sending (links/hashtags structure, the `[720p]` tag, date line and source URL are preserved).
-  `/tra <code|name|off>` sets it directly. Translation uses free keyless endpoints (Google Translate public endpoint first,
-  MyMemory as fallback) via the normal direct→proxy fallback; if both are unreachable the
+  `/tra <code|name|off>` sets it directly and immediately runs a **live test translation** so you
+  can see whether the endpoints are reachable from the server right now. Translation tries three
+  free keyless endpoints in order (Google Translate public endpoint, then Microsoft Edge, then
+  MyMemory) via the normal direct→proxy fallback — multiple providers matter because Google
+  rate-limits shared datacenter IPs (Koyeb) and MyMemory's anonymous quota is per-IP, so either
+  can be exhausted while the others still work. The last translation error (if any) is shown in
+  `/about` and `/tra`; if every endpoint is unreachable the
   **original text is sent** — posts are never lost over translation. Already-sent posts are not retro-translated.
 - `/redo <feed-id>` now **asks first** with inline buttons — 🔁 failed/blocked/missing only,
   📤 all latest posts, 🎬 videos only — instead of starting immediately. The same choices work as

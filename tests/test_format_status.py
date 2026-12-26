@@ -689,3 +689,67 @@ async def test_rss_shows_translated_source_name(bot_env, monkeypatch):
     monkeypatch.setattr("bot.translate_text", fake_translate)
     out = await router.handle_message(msg("/rss"))
     assert "#1" in out and "Perfect World Animation (7453780346)" in out
+
+
+# --------------------------------------------------------------- /tra live probe + error surfacing
+
+@pytest.mark.asyncio
+async def test_tra_direct_set_reports_live_probe_success(bot_env, monkeypatch):
+    router, store = bot_env
+
+    async def fake_translate(text, target, **kw):
+        return "Hello, world! This is a test."
+
+    monkeypatch.setattr("bot.translate_text", fake_translate)
+    out = await router.handle_message(msg("/tra en"))
+    assert "English" in out and store.get_setting("translate_to") == "en"
+    assert "✅ Live test works" in out and "Hello, world!" in out
+
+
+@pytest.mark.asyncio
+async def test_tra_direct_set_probe_failure_still_sets_language(bot_env, monkeypatch):
+    router, store = bot_env
+
+    async def fake_translate(text, target, **kw):
+        raise RuntimeError("endpoint down")
+
+    monkeypatch.setattr("bot.translate_text", fake_translate)
+    out = await router.handle_message(msg("/tra en"))
+    assert store.get_setting("translate_to") == "en"  # language still saved
+    assert "Live test FAILED" in out
+
+
+@pytest.mark.asyncio
+async def test_about_shows_translation_language_and_last_error(bot_env):
+    router, store = bot_env
+    store.set_setting("translate_to", "en")
+    store.set_setting("translate_last_error", "to en at 2026-12-26 09:00:00: RuntimeError: boom")
+    out = await router.handle_message(msg("/about"))
+    assert "Translation: English" in out and "last error" in out and "boom" in out
+
+
+def test_worker_records_and_clears_translation_error(world, monkeypatch):
+    import translator as translator_mod
+
+    world.store.set_setting("translate_to", "en")
+
+    async def boom(text, target, **kw):
+        raise RuntimeError("all endpoints down")
+
+    monkeypatch.setattr(translator_mod, "translate_text", boom)
+    w = wk.Worker(world, "w")
+    world.store.save_post(_named_post("81"))
+    world.store.enqueue("7453780346", "81", "text", {})
+    run(w.run_once())
+    assert world.tg.texts[0].startswith("完美世界动画正片")  # original sent, not lost
+    recorded = world.store.get_setting("translate_last_error")
+    assert "to en" in recorded and "RuntimeError" in recorded
+
+    async def ok(text, target, **kw):
+        return {"完美世界动画正片": "PW main episode", "完美世界动画": "Perfect World Animation"}.get(text, text)
+
+    monkeypatch.setattr(translator_mod, "translate_text", ok)
+    world.store.save_post(_named_post("82"))
+    world.store.enqueue("7453780346", "82", "text", {})
+    run(w.run_once())
+    assert world.store.get_setting("translate_last_error") == ""  # cleared on success

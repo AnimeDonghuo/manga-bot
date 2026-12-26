@@ -259,6 +259,7 @@ class CommandRouter:
                     self.ctx.store.set_setting("translate_to", code)
                     text = (f"🌐 Translation language set to {LANGS[code]} - new posts will be "
                             "translated (text posts + video captions). Use /tra to change.")
+                    text += await self._tra_probe(code)
                     toast = f"🌐 {LANGS[code]}"
                 else:
                     raise ValueError("bad language")
@@ -299,8 +300,18 @@ class CommandRouter:
         else:
             large = ("MTProto OFF - set LARGE_FILE_BACKEND=mtproto + TELEGRAM_API_ID/HASH "
                      "on the server (my.telegram.org/apps), then redeploy + /redo")
+        lang = ""
+        last_err = ""
+        try:
+            lang = self.ctx.store.get_setting("translate_to", "")
+            last_err = self.ctx.store.get_setting("translate_last_error", "")
+        except Exception:  # noqa: BLE001
+            pass
+        tra = f"Translation: {LANGS[lang]}" if lang in LANGS else "Translation: OFF"
+        if lang:
+            tra += f" (last error: {last_err})" if last_err else " (no recent errors)"
         return (f"Weibo → Telegram monitor\nVersion: {APP_VERSION}\nOwner ID: {self.ctx.owner_user_id}\n"
-                f"Bot API upload limit: 50 MB\nLarge files (>50 MB): {large}")
+                f"Bot API upload limit: 50 MB\nLarge files (>50 MB): {large}\n{tra}")
 
     async def cmd_stats(self, _m: dict[str, Any], _a: list[str]) -> str:
         s = self.ctx.store.stats()
@@ -335,6 +346,18 @@ class CommandRouter:
             return f"No jobs for post {key}."
         return "\n\n".join(_job_detail(j) for j in jobs)[:REPLY_LIMIT]
 
+    async def _tra_probe(self, code: str) -> str:
+        """Live translation check appended to /tra replies, so the owner sees
+        immediately whether the endpoints are reachable from this server."""
+        sample = "你好，世界！这是一个测试。"
+        try:
+            out = await translate_text(sample, code, timeout=12)
+        except Exception as exc:  # noqa: BLE001 - report, never fail the command
+            return (f"\n⚠️ Live test FAILED ({type(exc).__name__}) - translation is unreachable "
+                    "from this server right now, so new posts will fall back to the original "
+                    "language until it responds again. /about shows the last error.")
+        return f"\n✅ Live test works: {sample} → {out}"
+
     async def cmd_tra(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:
         """Choose the post translation language (persisted; applied to new posts).
 
@@ -349,13 +372,20 @@ class CommandRouter:
             code = a if a in LANGS else next((k for k, v in LANGS.items() if v.lower() == a), None)
             if code:
                 store.set_setting("translate_to", code)
-                return f"🌐 Translation language set to {LANGS[code]} - new posts will be translated."
+                return (f"🌐 Translation language set to {LANGS[code]} - new posts will be translated."
+                        + await self._tra_probe(code))
             return "Usage: /tra [en|hi|es|fr|de|it|pt|ru|ja|ko|off] - or just /tra to pick with buttons."
         current = store.get_setting("translate_to", "") if hasattr(store, "get_setting") else ""
         cur_name = LANGS.get(current, "Off (original language)")
         text = (f"🌐 Translate new posts to: {cur_name}\n"
                 "Pick a language - it will be remembered and applied to every new post "
                 "(text posts + video captions). If translation is unreachable, the original is sent.")
+        try:
+            last_err = store.get_setting("translate_last_error", "")
+        except Exception:  # noqa: BLE001
+            last_err = ""
+        if last_err:
+            text += f"\n⚠️ Last translation error: {last_err}"
         return RichReply(text, markup=_tra_markup(current))
 
     async def cmd_redo(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:

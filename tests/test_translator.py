@@ -160,3 +160,46 @@ def test_detect_source_by_script():
     assert translator._detect_source("안녕하세요") == "ko"
     assert translator._detect_source("Привет") == "ru"
     assert translator._detect_source("hello world") == "en"
+
+
+@pytest.mark.asyncio
+async def test_google_dead_falls_back_to_edge_before_mymemory():
+    calls = []
+
+    def handler(request):
+        host = request.url.host
+        if host == "edge.microsoft.com":
+            calls.append("edge-auth")
+            return httpx.Response(200, text="aaa.bbb." + "c" * 60)
+        if host == "api-edge.cognitive.microsofttranslator.com":
+            calls.append("edge")
+            assert request.headers.get("authorization", "").startswith("Bearer ")
+            assert request.url.params.get("from") == "zh-Hans"
+            assert request.url.params.get("to") == "en"
+            return httpx.Response(200, json=[{"translations": [{"text": "Perfect World", "to": "en"}]}])
+        if "mymemory" in host:
+            calls.append("mymemory")
+            return httpx.Response(500, text="must not be reached")
+        return httpx.Response(503, text="google down")
+
+    out = await translator.translate_text("完美世界", "en", transport=_transport(handler))
+    assert out == "Perfect World"
+    assert calls == ["edge-auth", "edge"]
+
+
+@pytest.mark.asyncio
+async def test_repeat_translation_served_from_cache(monkeypatch):
+    calls = {"n": 0}
+
+    async def fake_google(chunk, target, *, proxy, timeout, transport):
+        calls["n"] += 1
+        return "Hello"
+
+    monkeypatch.setattr(translator, "_google_chunk", fake_google)
+    translator._CACHE.clear()
+    try:
+        assert await translator.translate_text("你好", "en") == "Hello"
+        assert await translator.translate_text("你好", "en") == "Hello"
+        assert calls["n"] == 1  # second call served from the in-process cache
+    finally:
+        translator._CACHE.clear()

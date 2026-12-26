@@ -1,8 +1,15 @@
 """Post-text translation (owner-chosen language via /tra).
 
-Uses two free, keyless endpoints, in order:
+Uses three free, keyless endpoints, in order:
 1. Google Translate public endpoint (``translate_a/single``, POST then GET retry).
-2. MyMemory (``api.mymemory.translated.net``) as fallback.
+2. Microsoft Edge translator (``api-edge.cognitive.microsofttranslator.com``; the auth
+   token is fetched keylessly from ``edge.microsoft.com/translate/auth``).
+3. MyMemory (``api.mymemory.translated.net``) as last fallback.
+
+Multiple providers matter in production: Google rate-limits shared datacenter IPs
+(Koyeb) and MyMemory's anonymous quota is per-IP, so either can be exhausted while
+the others still work. Successful chunk translations are cached in-process so
+repeated strings (e.g. account names on every post) cost no requests.
 
 Both were verified live against this response parsing. Translation is best-effort:
 if every route fails, the caller falls back to the original text, so a post is
@@ -10,8 +17,11 @@ never lost because translation was unreachable.
 """
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -21,7 +31,17 @@ import weibo
 log = logging.getLogger("translator")
 
 GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
+EDGE_AUTH_URL = "https://edge.microsoft.com/translate/auth"
+EDGE_URL = "https://api-edge.cognitive.microsofttranslator.com/translate"
 MYMEMORY_URL = "https://api.mymemory.translated.net/get"
+
+_EDGE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_EDGE_FROM = {"zh": "zh-Hans", "en": "en", "ja": "ja", "ko": "ko", "ru": "ru",
+              "hi": "hi", "ar": "ar", "de": "de", "fr": "fr", "es": "es",
+              "it": "it", "pt": "pt"}
+_EDGE_TOKEN: dict[str, Any] = {"token": "", "exp": 0.0}
+_CACHE: dict[tuple[str, str], str] = {}  # (chunk, target) -> translation; real calls only
 
 # Languages offered by /tra (code -> display name).
 LANGS: dict[str, str] = {
@@ -138,17 +158,78 @@ async def _mymemory_chunk(chunk: str, target: str, *, proxy: str | None,
     return text
 
 
+def _jwt_exp(token: str) -> float:
+    try:
+        segment = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+        return float(payload.get("exp") or 0)
+    except Exception:  # noqa: BLE001 - unknown expiry: caller uses a conservative default
+        return 0.0
+
+
+async def _edge_token(proxy: str | None, timeout: float, transport: Any) -> str:
+    """Keyless Edge translator auth token (cached ~9 min for real calls)."""
+    now = time.time()
+    if transport is None and _EDGE_TOKEN["token"] and float(_EDGE_TOKEN["exp"]) > now + 60:
+        return str(_EDGE_TOKEN["token"])
+    async with httpx.AsyncClient(proxy=proxy, timeout=timeout, transport=transport,
+                                 headers={"User-Agent": _EDGE_UA}) as client:
+        resp = await client.get(EDGE_AUTH_URL)
+        resp.raise_for_status()
+    token = resp.text.strip()
+    if "." not in token or len(token) < 50:
+        raise TranslateError("edge auth returned no usable token")
+    exp = _jwt_exp(token) or (now + 480)
+    if transport is None:
+        _EDGE_TOKEN.update(token=token, exp=min(exp, now + 540))
+    return token
+
+
+async def _edge_chunk(chunk: str, target: str, *, proxy: str | None,
+                      timeout: float, transport: Any) -> str:
+    source = _detect_source(chunk)
+    if source == target:
+        return chunk  # already in the target language
+    token = await _edge_token(proxy, timeout, transport)
+    params = {"api-version": "3.0", "from": _EDGE_FROM.get(source, source), "to": target}
+    async with httpx.AsyncClient(proxy=proxy, timeout=timeout, transport=transport,
+                                 headers={"User-Agent": _EDGE_UA,
+                                          "Authorization": f"Bearer {token}",
+                                          "Content-Type": "application/json"}) as client:
+        resp = await client.post(EDGE_URL, params=params, json=[{"Text": chunk}])
+        resp.raise_for_status()
+    try:
+        text = str(resp.json()[0]["translations"][0]["text"])
+    except (TypeError, KeyError, IndexError) as exc:
+        raise TranslateError("unexpected edge translate response") from exc
+    if not text.strip():
+        raise TranslateError("edge translate returned empty text")
+    return text
+
+
 async def _translate_chunk(chunk: str, target: str, *, proxy: str | None,
                            timeout: float, transport: Any) -> str:
+    cache_key = (chunk, target)
+    if transport is None and cache_key in _CACHE:
+        return _CACHE[cache_key]
     try:
-        return await _google_chunk(chunk, target, proxy=proxy, timeout=timeout, transport=transport)
+        result = await _google_chunk(chunk, target, proxy=proxy, timeout=timeout, transport=transport)
     except Exception as google_exc:  # noqa: BLE001
-        log.warning("google translate failed (%s); trying fallback endpoint", type(google_exc).__name__)
-        parts = []
-        for sub in _chunks(chunk, limit=_MYMEMORY_CHUNK):
-            parts.append(await _mymemory_chunk(sub, target, proxy=proxy,
-                                               timeout=timeout, transport=transport))
-        return "".join(parts)
+        log.warning("google translate failed (%s); trying edge fallback", type(google_exc).__name__)
+        try:
+            result = await _edge_chunk(chunk, target, proxy=proxy, timeout=timeout, transport=transport)
+        except Exception as edge_exc:  # noqa: BLE001
+            log.warning("edge translate failed (%s); trying mymemory fallback", type(edge_exc).__name__)
+            parts = []
+            for sub in _chunks(chunk, limit=_MYMEMORY_CHUNK):
+                parts.append(await _mymemory_chunk(sub, target, proxy=proxy,
+                                                   timeout=timeout, transport=transport))
+            result = "".join(parts)
+    if transport is None:
+        if len(_CACHE) >= 1024:
+            _CACHE.clear()
+        _CACHE[cache_key] = result
+    return result
 
 
 async def translate_text(text: str, target: str, *, proxy: str | None = None,
