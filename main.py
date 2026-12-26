@@ -22,7 +22,8 @@ from store import Store
 from telegram_api import TelegramClient
 from web import build_app
 from weibo import split_text_exact
-from worker import BotApiUploader, Deps, GridFSBlobStore, MtprotoUploader, Worker
+from mtproto_uploader import MtprotoUploader
+from worker import BotApiUploader, Deps, GridFSBlobStore, RoutingUploader, Worker
 
 log = logging.getLogger("main")
 DRAIN_TIMEOUT = 600
@@ -63,8 +64,14 @@ class App:
         log.info("startup: recovered %d interrupted jobs", recovered)
         self.tg = TelegramClient(self.s.bot_token)
         await self.tg.__aenter__()
-        uploader = MtprotoUploader(self.s.large_file_backend) if self.s.large_file_backend == "mtproto" else BotApiUploader(self.tg)
-        self._uploader = uploader
+        bot_api = BotApiUploader(self.tg)
+        if self.s.large_file_backend == "mtproto":
+            self._mtproto = MtprotoUploader(self.s.api_id, self.s.api_hash, self.s.bot_token,
+                                            workdir=self.s.download_dir)
+            self._uploader = RoutingUploader(bot_api, self._mtproto)
+        else:
+            self._mtproto = None
+            self._uploader = bot_api  # files over 50 MB are then recorded as blocked
         self.router = CommandRouter(Context(store=self.store, tg=self.tg, supervisor=self, owner_user_id=self.s.owner_user_id,
                                             large_file_backend=self.s.large_file_backend))
         self._start_worker_generation()
@@ -171,6 +178,8 @@ class App:
         for t in self.tasks + list(self.redo_tasks):
             t.cancel()
         await asyncio.gather(*self.tasks, *self.redo_tasks, return_exceptions=True)
+        if getattr(self, "_mtproto", None):
+            await self._mtproto.stop()
         if self.tg:
             await self.tg.__aexit__(None, None, None)
         self.client.close()

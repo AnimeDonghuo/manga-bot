@@ -52,6 +52,11 @@ class Settings:
             raise ConfigError("OWNER_USER_ID must be an integer") from exc
         api_id = env.get("TELEGRAM_API_ID")
         api_hash = env.get("TELEGRAM_API_HASH")
+        backend = env.get("LARGE_FILE_BACKEND", "none")
+        if backend not in ("none", "mtproto"):
+            raise ConfigError("LARGE_FILE_BACKEND must be 'none' or 'mtproto'")
+        if backend == "mtproto" and not (api_id and api_hash):
+            raise ConfigError("LARGE_FILE_BACKEND=mtproto requires TELEGRAM_API_ID and TELEGRAM_API_HASH")
         secrets = tuple(s for s in (env["TELEGRAM_BOT_TOKEN"], api_hash or "", env["MONGODB_URI"],
                                     env.get("DASHBOARD_PASSWORD", "")) if s)
         return cls(
@@ -68,7 +73,7 @@ class Settings:
             dashboard_password=env.get("DASHBOARD_PASSWORD") or None,
             poll_interval=int(env.get("POLL_INTERVAL_SECONDS", "300")),
             download_dir=env.get("DOWNLOAD_DIR", "/tmp/weibo-bot"),
-            large_file_backend=env.get("LARGE_FILE_BACKEND", "none"),
+            large_file_backend=backend,
             ffmpeg=env.get("FFMPEG_PATH", "ffmpeg"),
             ffprobe=env.get("FFPROBE_PATH", "ffprobe"),
             secrets=secrets,

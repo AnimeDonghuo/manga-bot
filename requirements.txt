@@ -1,5 +1,8 @@
 # Pinned runtime dependencies (sandbox-verified versions).
 yt-dlp==2026.12.12
+# Large-file MTProto path (user-approved). cbgram is a Pyrogram fork; see README "Provenance".
+cbgram==3.1.9
+cbcrypto==0.6.1
 aiohttp==3.14.5
 pymongo==4.20.3
 httpx[socks]==0.29.0

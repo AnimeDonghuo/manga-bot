@@ -118,21 +118,23 @@ class BotApiUploader:
         return UploadResult(int(msg["message_id"]), video.get("file_id"))
 
 
-class MtprotoUploader:
-    """Large-file path (MTProto with API ID/hash + bot token). Disabled until the backend is approved.
-
-    Until then every >50 MB file is recorded as ``blocked`` with the reason, so nothing is skipped silently.
-    """
+class RoutingUploader:
+    """Files up to the Bot API limit go through the Bot API; larger files go through MTProto."""
 
     max_bytes = None
 
-    def __init__(self, backend: str):
-        self.backend = backend
+    def __init__(self, bot_api: "BotApiUploader", mtproto: Any):
+        self.bot_api = bot_api
+        self.mtproto = mtproto
 
     async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
                          caption: str, thumb: str | None) -> UploadResult:
-        raise LargeFileBackendUnavailable(
-            f"large-file backend '{self.backend}' is not enabled; file needs MTProto/self-hosted Bot API")
+        kwargs = dict(duration=duration, width=width, height=height, caption=caption, thumb=thumb)
+        if os.path.getsize(path) <= BOT_API_UPLOAD_LIMIT:
+            return await self.bot_api.send_video(chat_id, path, **kwargs)
+        if self.mtproto is None:
+            raise LargeFileBackendUnavailable("file exceeds 50 MB and LARGE_FILE_BACKEND is not mtproto")
+        return await self.mtproto.send_video(chat_id, path, **kwargs)
 
 
 @dataclass

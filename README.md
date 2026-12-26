@@ -16,7 +16,8 @@ State lives in MongoDB (metadata + GridFS media), so restarts and redeploys do n
 | `bot.py` | Owner-only commands (every command checks `OWNER_USER_ID`) |
 | `web.py` | `/healthz`, `/readyz`, owner-authenticated `/dashboard` |
 | `proxy_pool.py` | `python proxy_pool.py check --proxy-file proxies.txt` (saves only verified proxies, mode 600) |
-| `tests/` | 86 unit/integration tests (`pytest tests/`) |
+| `mtproto_uploader.py` | Large-file MTProto path (cbgram), in-memory session |
+| `tests/` | 95 offline tests. Run with `FFPROBE_PATH=<ffprobe> pytest tests/` (media tests need ffmpeg and ffprobe) |
 
 ## Environment variables (never commit these)
 
@@ -41,11 +42,23 @@ Optional: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (needed for MTProto large-file 
 - Restart policy: automatic restart on failure. SIGTERM triggers a drain: in-flight job finishes, leases are released.
 - Put every variable above in Koyeb secrets, not in the repo.
 
-## Large files: what is verified and what is not
+## Large files (over 50 MB)
 
-- Bot API uploads are limited to 50 MB. Larger renditions are **recorded as `blocked`** with the reason and keep their durable GridFS copy; they are never silently skipped.
-  They are sent once a large-file backend is enabled and `/redo <id>` is run.
-- `LARGE_FILE_BACKEND=mtproto` is a placeholder: the MTProto uploader is not implemented until the backend is approved (see status below).
+- `LARGE_FILE_BACKEND=none` (default): files over 50 MB are recorded as `blocked` with the reason, keep their durable GridFS copy, and are never silently skipped.
+- `LARGE_FILE_BACKEND=mtproto`: files over 50 MB go through `mtproto_uploader.py` (cbgram 3.1.9, bot token + `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`, in-memory session, no proxy). Files at or under 50 MB still use the Bot API.
+- After enabling the backend, run `/redo <feed-id>` to resume blocked files from GridFS (no re-download).
+- The MTProto path has offline tests only (fake client). A live upload test and a speed benchmark have **not** been run.
+
+## Provenance: cbgram / cbcrypto (user-approved, with risks)
+
+Checked from PyPI and the installed wheels on the build sandbox:
+- `cbgram` 3.1.9 is a fork of Pyrogram 2.0.106 that installs under the `pyrogram` package name. About 2,000 files differ from upstream.
+  The fork adds a web-proxy carrier (MTProto tunnelled over HTTP relays), a stream server that binds `0.0.0.0:8080` by default, and a Rust "core" that is on by default.
+  Those features are not used here: no proxy is configured for the MTProto client, and `stream_link` is never called. Keep it that way.
+- `cbcrypto` 0.6.1 ships a compiled `.so` with no public source in the wheel.
+- The GitHub repo (`abhiadi23/cbgram`) was created about six weeks before this check, has a single personal owner and 6 stars. Its docs URL is a placeholder.
+
+The user accepted these risks and chose to proceed. Pin and review them again before any upgrade.
 
 ## Status
 
