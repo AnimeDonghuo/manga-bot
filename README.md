@@ -69,10 +69,10 @@ Add saved proxies either way:
 
 - **Telegram:** `/addproxy <scheme://[user:pass@]host:port> [more]`, `/proxy` to list (passwords masked),
   `/delproxy <proxy-url>` to remove, `/checkproxy <proxy-url>` to live-test one in the background
-  (latest-post API + video bytes; a passing proxy is auto-saved).
+  (latest-post API + video bytes; a passing proxy is auto-saved). You can also send a .txt file (one proxy per line, up to 5000 lines / 2 MB) as a Telegram document and the bot bulk-saves it with a saved/invalid count summary.
 - **Dashboard:** open the service URL (browsers redirect from `/` to `/dashboard`) or go straight to
   `/dashboard`; sign in with `DASHBOARD_PASSWORD` (password-only page — no username asked). **Proxies** section — paste URLs (one per line)
-  or upload a `.txt` file with the file picker, then **Add proxies**; remove with the per-row button.
+  or upload a `.txt` file with the file picker, then **Add proxies** (progress + added/skipped/invalid counts are shown before the list reloads; up to 5000 lines per upload); remove with the per-row button.
   API equivalents: `GET/POST/DELETE /dashboard/proxies` (same owner Basic auth; POST accepts JSON
   `{text|url|proxies[]}`, form fields, an uploaded file part, or a raw text body). Credentials are
   never returned by the API/UI (masked), and saved proxies live in MongoDB so they survive redeploys.

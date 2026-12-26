@@ -233,3 +233,66 @@ def test_dashboard_proxies_disabled_without_password():
             assert (await c.get("/dashboard/proxies")).status == 503
             assert (await c.post("/dashboard/proxies", json={"text": PROXY1})).status == 503
     run(go())
+
+
+# ---------------------------------------------------------------- bulk .txt uploads
+
+def _gen_proxies(n, start=0):
+    return [f"socks5://10.0.{(start + i) // 256}.{(start + i) % 256}:1080" for i in range(n)]
+
+
+def test_bot_accepts_txt_document_with_350_proxies():
+    store = make_store()
+    txt = "\n".join(_gen_proxies(350) + ["bad-line", "# comment", ""])
+
+    class FakeTg:
+        async def download_file(self, file_id, max_bytes=2 * 1024 * 1024):
+            assert file_id == "fid1"
+            return txt.encode()
+
+    router = CommandRouter(Context(store=store, tg=FakeTg(), supervisor=None, owner_user_id=OWNER))
+    message = {"from": {"id": OWNER}, "chat": {"id": OWNER},
+               "document": {"file_id": "fid1", "file_name": "proxies.txt",
+                            "mime_type": "text/plain", "file_size": len(txt)}}
+    out = run(router.handle_message(message))
+    assert "351 proxy lines" in out and "Saved 350 new" in out and "invalid 1" in out
+    assert store.proxy_count() == 350
+    # Non-owner documents are ignored entirely (no download, no save, no reply).
+    assert run(router.handle_message({**message, "from": {"id": 999}})) is None
+    assert store.proxy_count() == 350
+
+
+def test_addproxy_reports_truncation_instead_of_silent():
+    store = make_store()
+    router = CommandRouter(Context(store=store, tg=None, supervisor=None, owner_user_id=OWNER))
+    out = run(router.handle_message(msg("/addproxy " + " ".join(_gen_proxies(101)))))
+    assert "Only the first 100" in out and "ignored" in out
+    assert store.proxy_count() == 100
+
+
+def test_dashboard_accepts_large_txt_and_reports_counts(monkeypatch):
+    import web as web_mod
+
+    store = make_store()
+    app = build_app(store, dashboard_password="pw-123456", worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            page = await c.get("/dashboard", headers=auth_headers())
+            body = await page.text()
+            assert 'id="addProxyBtn"' in body and "Uploading" in body  # progress + feedback UI
+            text = "\n".join(_gen_proxies(600) + ["bad", "# comment"])
+            r = await c.post("/dashboard/proxies", headers=auth_headers(), json={"text": text})
+            assert r.status == 200
+            data = await r.json()
+            assert data["added"] == 600 and data["received"] == 601
+            assert data["invalid_count"] == 1 and data["truncated"] == 0 and data["count"] == 600
+            # Over-limit uploads are processed up to the cap and *reported*, never silent.
+            monkeypatch.setattr(web_mod, "PROXY_LINE_LIMIT", 5)
+            r2 = await c.post("/dashboard/proxies", headers=auth_headers(),
+                              json={"text": "\n".join(_gen_proxies(8, start=1000))})
+            data2 = await r2.json()
+            assert r2.status == 200 and data2["received"] == 8
+            assert data2["processed"] == 5 and data2["truncated"] == 3 and data2["added"] == 5
+    run(go())
+    assert store.proxy_count() == 605

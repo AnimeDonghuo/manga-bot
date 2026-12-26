@@ -395,3 +395,28 @@ def test_dashboard_login_disabled_without_password():
             assert (await c.get("/dashboard/login")).status == 503
             assert (await c.post("/dashboard/login", data={"password": "x"})).status == 503
     run(go())
+
+
+def test_download_file_via_getfile_and_size_cap():
+    content = "\n".join(f"socks5://10.0.{i // 256}.{i % 256}:1080" for i in range(350))
+
+    async def handler(request):
+        if request.path.endswith("/getFile"):
+            return web.json_response({"ok": True, "result": {"file_path": "documents/proxies.txt",
+                                                             "file_size": len(content)}})
+        if "/file/bot" in request.path:
+            return web.Response(text=content)
+        return web.json_response({"ok": False, "description": "nope"}, status=404)
+
+    async def go():
+        server = await _server(handler)
+        try:
+            base = str(server.make_url("")).rstrip("/")
+            async with TelegramClient(TOKEN, api_base=base) as tg:
+                blob = await tg.download_file("fid-1")
+                assert blob.decode().splitlines() == content.splitlines()
+                with pytest.raises(TelegramError):
+                    await tg.download_file("fid-1", max_bytes=10)
+        finally:
+            await server.close()
+    run(go())

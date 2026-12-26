@@ -22,6 +22,9 @@ log = logging.getLogger("bot")
 APP_VERSION = "1.0.0"
 MAX_FEEDS = 100
 MAX_ADD_PER_CALL = 20
+PROXY_ADD_LIMIT = 100  # /addproxy proxies per text message (bulk lists go by .txt file)
+MAX_PROXY_LINES = 5000  # proxy lines processed from one uploaded .txt (rest reported)
+MAX_PROXY_FILE_BYTES = 2 * 1024 * 1024
 REPLY_LIMIT = 3800
 RSS_PAGE_SIZE = 5  # feeds per /rss page, so one Telegram message stays tidy
 
@@ -154,6 +157,13 @@ class CommandRouter:
 
     async def handle_message(self, message: dict[str, Any]) -> str | None:
         """Return the reply text for the owner, or None (non-owners get no reply and no data)."""
+        document = message.get("document")
+        if document:
+            if not self.is_owner(message):
+                log.warning("denied document upload from non-owner user id %s",
+                            (message.get("from") or {}).get("id"))
+                return None
+            return await self._handle_proxy_document(message)
         text = message.get("text") or ""
         if not text.startswith("/"):
             return None
@@ -561,6 +571,65 @@ class CommandRouter:
         lines.append("Proxies are tried only after the direct connection fails.")
         return "\n".join(lines)[:REPLY_LIMIT]
 
+    def _proxy_lines(self, lines: list[str], *, source: str, label: str) -> str:
+        """Validate + save proxy lines from an uploaded .txt; return the summary reply."""
+        if not hasattr(self.ctx.store, "add_proxy"):
+            return "Proxy storage unavailable in this build."
+        valid: list[str] = []
+        invalid: list[str] = []
+        received = 0
+        truncated = 0
+        for line in lines:
+            s = str(line).strip()
+            if not s or s.startswith("#"):
+                continue
+            received += 1
+            if received > MAX_PROXY_LINES:
+                truncated += 1
+                continue
+            try:
+                valid.append(normalize_proxy(s))
+            except ProxyFormatError as exc:
+                invalid.append(f"{redact_proxy(s)[:60]}: {exc}")
+        if hasattr(self.ctx.store, "add_proxies"):
+            added, skipped = self.ctx.store.add_proxies(valid, source=source)
+        else:
+            added = sum(1 for u in valid if self.ctx.store.add_proxy(u, source=source))
+            skipped = len(valid) - added
+        out = [f"📄 {label}: {received} proxy lines",
+               f"✅ Saved {added} new · {skipped} already present · ❌ invalid {len(invalid)}"]
+        if truncated:
+            out.append(f"⚠️ Only the first {MAX_PROXY_LINES} lines were processed; {truncated} more ignored — split the file and send the rest separately.")
+        for item in invalid[:10]:
+            out.append(f"invalid {item}")
+        if len(invalid) > 10:
+            out.append(f"…and {len(invalid) - 10} more invalid lines")
+        out.append("Format-checked and saved. Live-test one with /checkproxy <url>.")
+        return "\n".join(out)[:REPLY_LIMIT]
+
+    async def _handle_proxy_document(self, message: dict[str, Any]) -> str:
+        """Owner sent a .txt file: download it and save every proxy line in bulk."""
+        doc = message.get("document") or {}
+        name = str(doc.get("file_name") or "proxies.txt")
+        mime = str(doc.get("mime_type") or "")
+        if not (name.lower().endswith(".txt") or mime.startswith("text/")):
+            return "Please send a .txt proxy list (one proxy URL per line)."
+        try:
+            size = int(doc.get("file_size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if size > MAX_PROXY_FILE_BYTES:
+            return f"File too large ({size} bytes; max {MAX_PROXY_FILE_BYTES}). Split it into smaller .txt files."
+        tg = self.ctx.tg
+        if tg is None or not hasattr(tg, "download_file"):
+            return "File download is unavailable in this build."
+        try:
+            blob = await tg.download_file(str(doc.get("file_id") or ""))
+        except Exception as exc:  # noqa: BLE001 - tell the owner, never raise into the loop
+            return f"Could not download {name}: {type(exc).__name__} (see server logs)."
+        return self._proxy_lines(blob.decode("utf-8", "replace").splitlines(),
+                                 source="telegram-file", label=name)
+
     async def cmd_addproxy(self, _m: dict[str, Any], args: list[str]) -> str:
         if not args:
             return "Usage: /addproxy <scheme://[user:pass@]host:port> [more...]  (http/https/socks5)"
@@ -568,7 +637,7 @@ class CommandRouter:
             return "Proxy storage unavailable in this build."
         out = []
         added = skipped = 0
-        for raw in args[:MAX_ADD_PER_CALL]:
+        for raw in args[:PROXY_ADD_LIMIT]:
             try:
                 url = normalize_proxy(raw)
             except ProxyFormatError as exc:
@@ -580,6 +649,8 @@ class CommandRouter:
             else:
                 skipped += 1
                 out.append(f"already saved: {redact_proxy(url)}")
+        if len(args) > PROXY_ADD_LIMIT:
+            out.append(f"⚠️ Only the first {PROXY_ADD_LIMIT} proxies in this message were saved; {len(args) - PROXY_ADD_LIMIT} ignored. Send a .txt file for bulk lists.")
         out.append(f"Saved {added} new, {skipped} already present. Test one with /checkproxy <url>.")
         return "\n".join(out)[:REPLY_LIMIT]
 

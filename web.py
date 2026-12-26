@@ -20,6 +20,7 @@ HEARTBEAT_MAX_AGE = timedelta(seconds=120)
 DASHBOARD_USER = "owner"
 DASHBOARD_COOKIE = "dashboard_session"
 SESSION_MAX_AGE = 7 * 24 * 3600  # password-login cookie lifetime (seconds)
+PROXY_LINE_LIMIT = 5000  # proxy lines processed per upload (the rest is reported, never silent)
 
 
 def _check_basic(request: web.Request, password: str) -> bool:
@@ -100,17 +101,30 @@ def _login_page(message: str = "") -> str:
 PROXY_SCRIPT = """<script>
 function proxyMsg(t){var el=document.getElementById('proxyMsg'); if(el){el.textContent=t;}}
 async function addProxies(){
+  var btn=document.getElementById('addProxyBtn');
+  var file=document.getElementById('proxyFile').files[0];
   var text=document.getElementById('proxyText').value;
-  var files=document.getElementById('proxyFile').files;
-  if(files.length){ text=await files[0].text(); }
-  if(!text.trim()){proxyMsg('Paste proxy URLs or choose a .txt file first.');return;}
+  if(!file && !text.trim()){proxyMsg('Paste proxy URLs or choose a .txt file first.');return;}
+  if(btn){btn.disabled=true;}
+  proxyMsg(file?('Uploading '+file.name+' ('+file.size+' bytes)… saving, please wait'):'Saving proxies, please wait…');
   try{
-    var r=await fetch('/dashboard/proxies',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:text})});
+    var r;
+    if(file){
+      var form=new FormData();
+      form.append('file', file);
+      r=await fetch('/dashboard/proxies',{method:'POST',body:form});
+    }else{
+      r=await fetch('/dashboard/proxies',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:text})});
+    }
     var data=await r.json().catch(function(){return {};});
-    if(!r.ok){proxyMsg('Failed ('+r.status+'): '+(data.error||'session expired? reload and log in again'));return;}
-    proxyMsg('Added '+data.added+', already present '+data.skipped+', invalid '+(data.invalid?data.invalid.length:0)+'. Reloading…');
-    setTimeout(function(){location.reload();},700);
-  }catch(e){proxyMsg('Request failed: '+e);}
+    if(!r.ok){proxyMsg('Failed ('+r.status+'): '+(data.error||'session expired? reload and log in again'));if(btn){btn.disabled=false;}return;}
+    var inv=(typeof data.invalid_count==='number')?data.invalid_count:(data.invalid?data.invalid.length:0);
+    var msg='Done: added '+data.added+', already present '+data.skipped+', invalid '+inv+' (of '+(data.received||'?')+' proxy lines).';
+    if(data.truncated){msg+=' Only the first 5000 lines were processed — upload the rest in a second file.';}
+    msg+=' Format-checked and saved; live-test with Telegram /checkproxy. Reloading list…';
+    proxyMsg(msg);
+    setTimeout(function(){location.reload();},3000);
+  }catch(e){proxyMsg('Request failed: '+e);if(btn){btn.disabled=false;}}
 }
 async function delProxy(masked){
   if(!confirm('Remove proxy '+masked+'?')){return;}
@@ -121,7 +135,7 @@ async function delProxy(masked){
 
 
 def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[], list[str]]) -> web.Application:
-    app = web.Application()
+    app = web.Application(client_max_size=4 * 1024 * 1024)  # dashboard .txt proxy uploads can be a few MB
 
     async def healthz(_r: web.Request) -> web.Response:
         # Liveness only: the web process is up and serving.
@@ -268,14 +282,23 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
             return web.json_response({"error": f"Could not parse request: {type(exc).__name__}"}, status=400)
         valid: list[str] = []
         invalid: list[dict[str, str]] = []
-        for line in lines[:500]:
+        invalid_count = 0
+        received = 0
+        truncated = 0
+        for line in lines:
             s = line.strip()
             if not s or s.startswith("#"):
+                continue
+            received += 1
+            if received > PROXY_LINE_LIMIT:
+                truncated += 1
                 continue
             try:
                 valid.append(normalize_proxy(s))
             except ProxyFormatError as exc:
-                invalid.append({"value": redact_proxy(s), "error": str(exc)})
+                invalid_count += 1
+                if len(invalid) < 50:  # response list is capped; the total count is exact
+                    invalid.append({"value": redact_proxy(s), "error": str(exc)})
         if hasattr(store, "add_proxies"):
             added, skipped = store.add_proxies(valid, source="dashboard")
         else:
@@ -283,6 +306,8 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
             skipped = len(valid) - added
         current = docs()
         return web.json_response({"added": added, "skipped": skipped, "invalid": invalid,
+                                  "invalid_count": invalid_count, "received": received,
+                                  "processed": min(received, PROXY_LINE_LIMIT), "truncated": truncated,
                                   "count": len(current),
                                   "proxies": [redact_proxy(d["url"]) for d in current]})
 
@@ -330,10 +355,10 @@ h2{{margin-top:28px}}</style></head><body>
 <p><a href="#proxies">Proxies</a> · <a href="#feeds">Feeds</a> · <a href="#queue">Queue</a> · <a href="#uploads">Uploads</a> · <a href="#errors">Errors</a> · <a href="/dashboard/logout">Log out</a></p>
 <h2 id="proxies">Proxies</h2>
 <p>Saved proxies are tried automatically when the direct connection fails — for Weibo pages/downloads <b>and</b> for translation endpoints (Google/Edge/MyMemory), so a proxy with a different IP can bypass per-IP rate limits on Koyeb's shared egress.
-You can also add them from Telegram with <code>/addproxy</code>. Passwords are masked below; proxies are stored in MongoDB.</p>
+You can also add them from Telegram with <code>/addproxy</code>. Passwords are masked below; proxies are stored in MongoDB. Large .txt uploads (up to 5000 lines) show progress and counts below before the list reloads. Format-checked here; live-test single proxies with Telegram <code>/checkproxy</code>.</p>
 <ul>{proxy_rows or '<li>none saved</li>'}</ul>
 <p><textarea id="proxyText" rows="4" cols="70" placeholder="socks5://user:pass@host:port (one per line)"></textarea></p>
-<p><input type="file" id="proxyFile" accept=".txt,text/plain"> <button type="button" onclick="addProxies()">Add proxies</button></p>
+<p><input type="file" id="proxyFile" accept=".txt,text/plain"> <button type="button" id="addProxyBtn" onclick="addProxies()">Add proxies</button></p>
 <p id="proxyMsg"></p>
 <h2>Uploads</h2><ul>{up or '<li>none</li>'}</ul>
 <h2 id="feeds">Feeds</h2><table><tr><th>ID</th><th>UID</th><th>Last post</th><th>Last checked</th><th>Last error</th></tr>{feed_rows}</table>

@@ -31,7 +31,8 @@ class FileTooLargeForBotApi(TelegramError):
 class TelegramClient:
     def __init__(self, token: str, api_base: str = "https://api.telegram.org", session: aiohttp.ClientSession | None = None):
         self._token = token
-        self._base = f"{api_base.rstrip('/')}/bot{token}"
+        self._api_base = api_base.rstrip("/")
+        self._base = f"{self._api_base}/bot{token}"
         self._session = session
         self._own_session = session is None
 
@@ -100,6 +101,29 @@ class TelegramClient:
     async def get_updates(self, offset: int, timeout: int = 25) -> list[dict[str, Any]]:
         return await self._call("getUpdates", {"offset": offset, "timeout": timeout,
                                                "allowed_updates": ["message", "callback_query"]}, timeout=timeout + 15)
+
+    async def get_file(self, file_id: str) -> dict[str, Any]:
+        return await self._call("getFile", {"file_id": file_id})
+
+    async def download_file(self, file_id: str, max_bytes: int = 2 * 1024 * 1024) -> bytes:
+        """Download a bot-received file (e.g. an uploaded .txt proxy list), size-capped."""
+        assert self._session is not None, "use `async with TelegramClient(...)`"
+        info = await self.get_file(file_id)
+        file_path = str((info or {}).get("file_path") or "")
+        if not file_path:
+            raise TelegramError("getFile returned no file_path", permanent=True)
+        url = f"{self._api_base}/file/bot{self._token}/{file_path}"
+        try:
+            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
+                if resp.status != 200:
+                    raise TelegramError(f"download failed ({resp.status})", code=resp.status,
+                                        permanent=400 <= resp.status < 500)
+                blob = await resp.content.read(max_bytes + 1)
+        except aiohttp.ClientError as exc:
+            raise TelegramError(f"download network error: {self._safe(exc)}") from None
+        if len(blob) > max_bytes:
+            raise TelegramError(f"file exceeds {max_bytes} bytes", permanent=True)
+        return blob
 
     async def send_text(self, chat_id: str | int, text: str, parse_mode: str | None = None) -> dict[str, Any]:
         # parse_mode is None (default) for exact plain text; "HTML" only for text we converted

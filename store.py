@@ -259,14 +259,26 @@ class Store:
             return False
 
     def add_proxies(self, urls: list[str], source: str = "dashboard") -> tuple[int, int]:
-        """Save many proxies; returns (added, already_present)."""
-        added = skipped = 0
-        for url in urls:
-            if self.add_proxy(url, source=source):
-                added += 1
-            else:
-                skipped += 1
-        return added, skipped
+        """Save many proxies; returns (added, already_present).
+
+        Bulk path: dedupe in-process, drop already-saved URLs with one query,
+        then a single insert_many — thousands of lines stay fast (the old
+        one-insert-per-proxy loop could time out on big .txt uploads).
+        """
+        unique = list(dict.fromkeys(urls))
+        if not unique:
+            return 0, 0
+        existing = {d["url"] for d in self.proxies.find({}, {"url": 1})}
+        fresh = [u for u in unique if u not in existing]
+        added = 0
+        if fresh:
+            docs = [{"url": u, "added_at": utcnow(), "source": source} for u in fresh]
+            try:
+                self.proxies.insert_many(docs, ordered=False)
+                added = len(fresh)
+            except DuplicateKeyError:  # concurrent writer raced us: exact per-item accounting
+                added = sum(1 for u in fresh if self.add_proxy(u, source=source))
+        return added, len(urls) - added
 
     def list_proxy_docs(self) -> list[dict[str, Any]]:
         return list(self.proxies.find({}, sort=[("added_at", ASCENDING), ("url", ASCENDING)]))
