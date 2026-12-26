@@ -95,3 +95,68 @@ def test_langs_offered():
     assert translator.LANGS["en"] == "English"
     assert translator.LANGS["hi"] == "Hindi"
     assert len(translator.LANGS) >= 8
+
+
+def _q_of(request):
+    import urllib.parse
+    if request.method == "GET":
+        return request.url.params.get("q", "")
+    for part in request.content.decode().split("&"):
+        if part.startswith("q="):
+            return urllib.parse.unquote_plus(part[2:])
+    return ""
+
+
+@pytest.mark.asyncio
+async def test_google_post_failure_retries_get():
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(405, text="no post")
+        return httpx.Response(200, json=[[["Hello", _q_of(request)]]])
+
+    out = await translator.translate_text("你好", "en", transport=_transport(handler))
+    assert out == "Hello"
+
+
+@pytest.mark.asyncio
+async def test_google_dead_falls_back_to_mymemory():
+    def handler(request):
+        if "mymemory" in str(request.url.host):
+            assert request.url.params.get("langpair") == "zh|en"
+            return httpx.Response(200, json={
+                "responseData": {"translatedText": "Perfect World", "match": 0.9},
+                "responseStatus": 200, "responseDetails": ""})
+        return httpx.Response(503, text="google down")
+
+    out = await translator.translate_text("完美世界", "en", transport=_transport(handler))
+    assert out == "Perfect World"
+
+
+@pytest.mark.asyncio
+async def test_all_endpoints_dead_raises():
+    def handler(request):
+        return httpx.Response(503, text="down")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await translator.translate_text("完美世界", "en", transport=_transport(handler))
+
+
+@pytest.mark.asyncio
+async def test_mymemory_quota_is_an_error_not_garbage():
+    def handler(request):
+        if "mymemory" in str(request.url.host):
+            return httpx.Response(200, json={
+                "responseData": {"translatedText": "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS"},
+                "responseStatus": 403, "responseDetails": "QUOTA LIMIT EXCEEDED"})
+        return httpx.Response(503, text="google down")
+
+    with pytest.raises(translator.TranslateError):
+        await translator.translate_text("完美世界", "en", transport=_transport(handler))
+
+
+def test_detect_source_by_script():
+    assert translator._detect_source("完美世界") == "zh"
+    assert translator._detect_source("こんにちは") == "ja"
+    assert translator._detect_source("안녕하세요") == "ko"
+    assert translator._detect_source("Привет") == "ru"
+    assert translator._detect_source("hello world") == "en"

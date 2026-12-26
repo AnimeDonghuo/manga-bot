@@ -90,9 +90,9 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
   German, Italian, Portuguese, Russian, Japanese, Korean, or Off). The choice is remembered in
   MongoDB and applied to every new post — text posts and video-caption bodies are translated before
   sending (links/hashtags structure, the `[720p]` tag, date line and source URL are preserved).
-  `/tra <code|name|off>` sets it directly. Translation uses Google Translate's public endpoint
-  (no API key) via the normal direct→proxy fallback; if it's unreachable the **original text is
-  sent** — posts are never lost over translation. Already-sent posts are not retro-translated.
+  `/tra <code|name|off>` sets it directly. Translation uses free keyless endpoints (Google Translate public endpoint first,
+  MyMemory as fallback) via the normal direct→proxy fallback; if both are unreachable the
+  **original text is sent** — posts are never lost over translation. Already-sent posts are not retro-translated.
 - `/redo <feed-id>` now **asks first** with inline buttons — 🔁 failed/blocked/missing only,
   📤 all latest posts, 🎬 videos only — instead of starting immediately. The same choices work as
   text: `/redo <id> missing|all|videos`, and `--force` still means "all".

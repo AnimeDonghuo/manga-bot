@@ -1,8 +1,12 @@
 """Post-text translation (owner-chosen language via /tra).
 
-Uses Google Translate's public endpoint (no API key). Translation is best-effort:
-any failure raises, and the worker falls back to sending the original text, so a
-post is never lost because translation was unreachable.
+Uses two free, keyless endpoints, in order:
+1. Google Translate public endpoint (``translate_a/single``, POST then GET retry).
+2. MyMemory (``api.mymemory.translated.net``) as fallback.
+
+Both were verified live against this response parsing. Translation is best-effort:
+if every route fails, the caller falls back to the original text, so a post is
+never lost because translation was unreachable.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import weibo
 log = logging.getLogger("translator")
 
 GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
+MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 
 # Languages offered by /tra (code -> display name).
 LANGS: dict[str, str] = {
@@ -32,7 +37,8 @@ LANGS: dict[str, str] = {
     "ko": "Korean",
 }
 
-_CHUNK_LIMIT = 1200  # chars per request (keeps encoded bodies comfortably sized)
+_CHUNK_LIMIT = 1200  # chars per Google request
+_MYMEMORY_CHUNK = 450  # MyMemory caps q at ~500 chars
 
 
 class TranslateError(RuntimeError):
@@ -72,17 +78,77 @@ def _join_segments(payload: Any) -> str:
     return "".join(out)
 
 
-async def _translate_chunk(chunk: str, target: str, *, proxy: str | None,
-                           timeout: float, transport: Any) -> str:
+def _detect_source(text: str) -> str:
+    """Best-effort source language by script (only used for the MyMemory fallback,
+    which needs an explicit source; Google auto-detects)."""
+    for ch in text:
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF:
+            return "ja"
+        if 0xAC00 <= o <= 0xD7AF:
+            return "ko"
+        if 0x0400 <= o <= 0x04FF:
+            return "ru"
+        if 0x0600 <= o <= 0x06FF:
+            return "ar"
+        if 0x0900 <= o <= 0x097F:
+            return "hi"
+        if 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            return "zh"
+    return "en"
+
+
+async def _google_chunk(chunk: str, target: str, *, proxy: str | None,
+                        timeout: float, transport: Any) -> str:
     params = {"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": chunk}
+    last_exc: Exception | None = None
     async with httpx.AsyncClient(proxy=proxy, timeout=timeout, transport=transport,
                                  headers={"User-Agent": weibo.MOBILE_UA}) as client:
-        resp = await client.post(GOOGLE_URL, data=params)
+        for use_post in (True, False):  # POST avoids URL-length limits; GET is the classic path
+            try:
+                resp = await (client.post(GOOGLE_URL, data=params) if use_post
+                              else client.get(GOOGLE_URL, params=params))
+                resp.raise_for_status()
+                translated = _join_segments(resp.json())
+                if translated.strip():
+                    return translated
+                last_exc = TranslateError("empty translation result")
+            except Exception as exc:  # noqa: BLE001 - try the other method, then caller falls back
+                last_exc = exc
+    raise last_exc if last_exc is not None else TranslateError("google translate failed")
+
+
+async def _mymemory_chunk(chunk: str, target: str, *, proxy: str | None,
+                          timeout: float, transport: Any) -> str:
+    source = _detect_source(chunk)
+    if source == target:
+        return chunk  # already in the target language
+    params = {"q": chunk, "langpair": f"{source}|{target}"}
+    async with httpx.AsyncClient(proxy=proxy, timeout=timeout, transport=transport,
+                                 headers={"User-Agent": weibo.MOBILE_UA}) as client:
+        resp = await client.get(MYMEMORY_URL, params=params)
         resp.raise_for_status()
-    translated = _join_segments(resp.json())
-    if not translated.strip():
-        raise TranslateError("empty translation result")
-    return translated
+    payload = resp.json()
+    details = str(payload.get("responseDetails") or "")
+    if payload.get("responseStatus") != 200:
+        raise TranslateError(f"mymemory status {payload.get('responseStatus')}: {details[:120]}")
+    text = str((payload.get("responseData") or {}).get("translatedText") or "").strip()
+    if not text or "MYMEMORY WARNING" in text.upper() or "QUOTA" in details.upper():
+        raise TranslateError("mymemory quota exceeded or empty result")
+    return text
+
+
+async def _translate_chunk(chunk: str, target: str, *, proxy: str | None,
+                           timeout: float, transport: Any) -> str:
+    try:
+        return await _google_chunk(chunk, target, proxy=proxy, timeout=timeout, transport=transport)
+    except Exception as google_exc:  # noqa: BLE001
+        log.warning("google translate failed (%s); trying fallback endpoint", type(google_exc).__name__)
+        parts = []
+        for sub in _chunks(chunk, limit=_MYMEMORY_CHUNK):
+            parts.append(await _mymemory_chunk(sub, target, proxy=proxy,
+                                               timeout=timeout, transport=transport))
+        return "".join(parts)
 
 
 async def translate_text(text: str, target: str, *, proxy: str | None = None,
