@@ -113,8 +113,22 @@ class MtprotoUploader:
             log.debug("mtproto: saved peer for %s unusable: %s", chat_id, type(exc).__name__)
             return None
 
+    @staticmethod
+    def _sendable(peer: Any) -> Any:
+        """Form of the peer that is safe to pass to pyrogram send methods.
+
+        A pyrogram ``Chat`` object is unhashable and crashes send internals
+        (``unhashable type: 'Chat'``); after ``get_chat`` the numeric id resolves
+        from pyrogram's peer cache. Raw ``InputPeerChannel`` objects (which carry
+        ``channel_id``) are passed through unchanged.
+        """
+        if hasattr(peer, "channel_id"):
+            return peer
+        pid = getattr(peer, "id", None)
+        return pid if isinstance(pid, int) else peer
+
     def _save_peer(self, chat_id: str, peer: Any) -> None:
-        self._peers[str(chat_id)] = peer
+        self._peers[str(chat_id)] = self._sendable(peer)
         if self._store is None:
             return
         parts = self._peer_parts(peer)
@@ -156,7 +170,7 @@ class MtprotoUploader:
                 harvested = await self._peer_via_raw(chat_id)  # for an access hash to persist
                 if harvested is not None:
                     self._save_peer(chat_id, harvested)
-            return peer
+            return self._sendable(peer)
         peer = await self._peer_via_raw(chat_id)
         if peer is None:
             peer = await self._peer_via_dialogs(chat_id)

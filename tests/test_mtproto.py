@@ -91,7 +91,9 @@ def test_mtproto_send_video_passes_metadata_and_returns_ids(tmp_path):
     # The numeric channel id is resolved to a peer object before sending
     # (fresh MTProto sessions fail with PEER_ID_INVALID otherwise).
     assert fake.get_chat_calls == ["-100"]
-    assert chat is fake.chat_obj
+    # Chat objects are unhashable in pyrogram internals: sends go by numeric id
+    # (resolved from the peer cache that get_chat just populated), never the object.
+    assert chat == -1001234567890 and chat is not fake.chat_obj
     assert kw["supports_streaming"] is True and kw["duration"] == 3
     assert kw["width"] == 1280 and kw["height"] == 720 and kw["video"] == str(video)
 
@@ -170,7 +172,7 @@ def test_peer_resolved_once_and_cached(tmp_path):
     asyncio.run(up.send_video("-1001234567890", str(video), **kw))
     asyncio.run(up.send_video("-1001234567890", str(video), **kw))
     assert fake.get_chat_calls == ["-1001234567890"]  # resolved once, then cached
-    assert all(call[0] is fake.chat_obj for call in fake.calls)
+    assert all(call[0] == -1001234567890 for call in fake.calls)  # numeric id, not Chat objects
 
 
 def test_peer_fallback_to_raw_id_when_get_chat_fails(tmp_path):
@@ -225,6 +227,6 @@ def test_stale_saved_peer_is_forgotten_and_refreshed_on_peer_invalid(tmp_path):
     res = asyncio.run(up.send_video("-1001234567890", str(video), duration=1, width=1,
                                     height=1, caption="", thumb=None))
     assert res.message_id == 4242
-    # Retried with the freshly resolved peer; the store now holds the new hash.
-    assert fake.calls[0][0] is fake.chat_obj
+    # Retried with the freshly resolved peer (by numeric id); store holds the new hash.
+    assert fake.calls[0][0] == -1001234567890
     assert json.loads(store.get_setting("mtproto_peer:-1001234567890"))["access_hash"] == 555
