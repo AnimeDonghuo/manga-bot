@@ -308,7 +308,7 @@ def test_root_browser_redirects_to_dashboard_and_probes_stay_safe():
             # Browser opening the service URL lands on the dashboard login, not raw JSON.
             browser = await c.get("/", headers={"Accept": "text/html,application/xhtml+xml"},
                                   allow_redirects=False)
-            assert browser.status == 302 and browser.headers.get("Location") == "/dashboard"
+            assert browser.status == 302 and browser.headers.get("Location") == "/dashboard/login"
             # Non-HTML clients get a data-free landing page (200), never feed/job data.
             landing = await c.get("/")
             assert landing.status == 200
@@ -336,4 +336,62 @@ def test_root_when_dashboard_disabled_tells_owner_to_set_password():
             assert r.status == 200  # still probe-safe, no redirect into a disabled dashboard
             body = await r.text()
             assert "Dashboard disabled" in body and "DASHBOARD_PASSWORD" in body
+    run(go())
+
+
+def test_dashboard_password_only_login_form_and_cookie():
+    from aiohttp.test_utils import TestClient
+    store = _web_store()
+    store.enqueue("7453780346", "4", "text", {})
+    app = build_app(store, dashboard_password="pw-123456", worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            # Password-only form: no username field anywhere.
+            page = await c.get("/dashboard/login")
+            assert page.status == 200
+            body = await page.text()
+            assert 'name="password"' in body and 'name="username"' not in body
+            assert 'action="/dashboard/login"' in body
+            # Wrong password: back to the form with an error, still 401.
+            bad = await c.post("/dashboard/login", data={"password": "wrong"})
+            assert bad.status == 401 and "Wrong password" in await bad.text()
+            # Right password: signed session cookie + redirect to the dashboard.
+            ok = await c.post("/dashboard/login", data={"password": "pw-123456"},
+                              allow_redirects=False)
+            assert ok.status == 302 and ok.headers.get("Location") == "/dashboard"
+            set_cookie = ok.headers.get("Set-Cookie", "")
+            assert "dashboard_session=" in set_cookie and "httponly" in set_cookie.lower()
+            cookie = set_cookie.split(";")[0]
+            # Cookie alone (no Authorization header) opens the dashboard...
+            dash = await c.get("/dashboard", headers={"Cookie": cookie})
+            assert dash.status == 200 and "Proxies" in await dash.text()
+            # ...and authorizes the proxies API the dashboard JS calls.
+            r = await c.post("/dashboard/proxies", headers={"Cookie": cookie},
+                             json={"text": "socks5://10.0.0.7:1080"})
+            assert r.status == 200 and (await r.json())["added"] == 1
+            # Root with the cookie serves the dashboard directly (no redirect loop).
+            root = await c.get("/", headers={"Cookie": cookie, "Accept": "text/html"},
+                               allow_redirects=False)
+            assert root.status == 200
+            # Logout clears the cookie and returns to the login form.
+            out = await c.get("/dashboard/logout", headers={"Cookie": cookie},
+                              allow_redirects=False)
+            assert out.status == 302 and out.headers.get("Location") == "/dashboard/login"
+            assert "dashboard_session=" in out.headers.get("Set-Cookie", "")
+            # After logout the jar is empty, so a forged cookie alone is rejected.
+            forged = await c.get("/dashboard",
+                                 headers={"Cookie": "dashboard_session=v1.9999999999.deadbeef"})
+            assert forged.status == 401
+    run(go())
+
+
+def test_dashboard_login_disabled_without_password():
+    from aiohttp.test_utils import TestClient
+    app = build_app(_web_store(), dashboard_password=None, worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            assert (await c.get("/dashboard/login")).status == 503
+            assert (await c.post("/dashboard/login", data={"password": "x"})).status == 503
     run(go())

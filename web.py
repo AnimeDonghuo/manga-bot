@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import html
+import time
 from datetime import timedelta
 from typing import Any, Callable
 
@@ -16,6 +18,8 @@ from store import utcnow
 
 HEARTBEAT_MAX_AGE = timedelta(seconds=120)
 DASHBOARD_USER = "owner"
+DASHBOARD_COOKIE = "dashboard_session"
+SESSION_MAX_AGE = 7 * 24 * 3600  # password-login cookie lifetime (seconds)
 
 
 def _check_basic(request: web.Request, password: str) -> bool:
@@ -29,12 +33,44 @@ def _check_basic(request: web.Request, password: str) -> bool:
     return hmac.compare_digest(user, DASHBOARD_USER) and hmac.compare_digest(pwd, password)
 
 
+def _session_token(password: str, expires: int) -> str:
+    """Stateless signed session token: v1.<expiry>.<hmac> (invalidated if the password rotates)."""
+    key = hashlib.sha256(f"weibo-telegram-dashboard:{password}".encode()).digest()
+    sig = hmac.new(key, f"v1.{expires}".encode(), hashlib.sha256).hexdigest()
+    return f"v1.{expires}.{sig}"
+
+
+def _valid_session(request: web.Request, password: str) -> bool:
+    raw = request.cookies.get(DASHBOARD_COOKIE, "")
+    parts = raw.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return False
+    try:
+        expires = int(parts[1])
+    except ValueError:
+        return False
+    if expires < int(time.time()):
+        return False
+    return hmac.compare_digest(raw, _session_token(password, expires))
+
+
+def _authenticated(request: web.Request, password: str) -> bool:
+    """Owner Basic auth (scripts/API) or the password-only login cookie (browser)."""
+    return _check_basic(request, password) or _valid_session(request, password)
+
+
+def _is_secure(request: web.Request) -> bool:
+    return (request.url.scheme == "https"
+            or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            or request.headers.get("X-Forwarded-Ssl", "").lower() == "on")
+
+
 def _root_page(dashboard_enabled: bool) -> str:
     """Data-free landing page for the service root (scripts/probes that don't ask for HTML)."""
     if dashboard_enabled:
-        action = ('<p><a href="/dashboard">Open owner dashboard</a></p>'
-                  '<p>Login with username <code>owner</code> and your '
-                  '<code>DASHBOARD_PASSWORD</code>.</p>')
+        action = ('<p><a href="/dashboard/login">Open owner dashboard</a></p>'
+                  '<p>Sign in with your dashboard password '
+                  '(the <code>DASHBOARD_PASSWORD</code> set on Koyeb) — no username needed.</p>')
     else:
         action = ('<p>Dashboard disabled: set <code>DASHBOARD_PASSWORD</code> on Koyeb, '
                   'redeploy, then open the dashboard.</p>')
@@ -47,16 +83,19 @@ def _root_page(dashboard_enabled: bool) -> str:
             "</body></html>")
 
 
-def _login_page() -> str:
-    """Shown after the browser Basic-auth prompt is cancelled/dismissed (401 body)."""
+def _login_page(message: str = "") -> str:
+    """Password-only sign-in form — no username field, no browser Basic prompt."""
+    note = f"<p>{html.escape(message)}</p>" if message else ""
     return ('<!doctype html><html><head><meta charset="utf-8">'
             "<title>Owner login required</title>"
-            "<style>body{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}</style>"
-            "</head><body><h1>Owner login required</h1>"
-            "<p>Your browser should have prompted for login. Use username <code>owner</code> "
-            "and the <code>DASHBOARD_PASSWORD</code> set on Koyeb.</p>"
-            '<p><a href="/dashboard">Try the dashboard login again</a> · '
-            '<a href="/">Service home</a></p></body></html>')
+            "<style>body{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}"
+            "input,button{font-size:16px;padding:8px}label{display:block;margin:12px 0}</style></head><body>"
+            "<h1>Owner login required</h1>" + note +
+            "<p>Enter the dashboard password (your <code>DASHBOARD_PASSWORD</code> on Koyeb).</p>"
+            '<form method="post" action="/dashboard/login">'
+            '<label>Dashboard password <input type="password" name="password" autocomplete="current-password" required autofocus></label> '
+            '<button type="submit">Sign in</button></form>'
+            '<p><a href="/">Service home</a></p></body></html>')
 
 PROXY_SCRIPT = """<script>
 function proxyMsg(t){var el=document.getElementById('proxyMsg'); if(el){el.textContent=t;}}
@@ -107,21 +146,53 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
     async def dashboard(request: web.Request) -> web.Response:
         if not dashboard_password:
             return web.Response(status=503, text="Dashboard disabled: set DASHBOARD_PASSWORD.")
-        if not _check_basic(request, dashboard_password):
+        if not _authenticated(request, dashboard_password):
+            if "text/html" in request.headers.get("Accept", "").lower():
+                return web.Response(status=302, headers={"Location": "/dashboard/login"},
+                                    text="Redirecting to /dashboard/login")
             return web.Response(status=401, text=_login_page(), content_type="text/html",
                                 headers={"WWW-Authenticate": 'Basic realm="owner"'})
         return web.Response(text=render_dashboard(store), content_type="text/html")
+
+    async def dashboard_login(request: web.Request) -> web.Response:
+        """Password-only sign-in (sets a signed session cookie); GET shows the form."""
+        if not dashboard_password:
+            return web.Response(status=503, text="Dashboard disabled: set DASHBOARD_PASSWORD.")
+        if _authenticated(request, dashboard_password):
+            return web.Response(status=302, headers={"Location": "/dashboard"})
+        if request.method == "GET":
+            return web.Response(text=_login_page(), content_type="text/html")
+        try:
+            form = await request.post()
+            supplied = str(form.get("password") or "")
+        except Exception:  # noqa: BLE001 - a malformed form counts as a failed sign-in
+            supplied = ""
+        if not hmac.compare_digest(supplied, dashboard_password):
+            return web.Response(status=401, text=_login_page("Wrong password — please try again."),
+                                content_type="text/html")
+        expires = int(time.time()) + SESSION_MAX_AGE
+        resp = web.Response(status=302, headers={"Location": "/dashboard"})
+        resp.set_cookie(DASHBOARD_COOKIE, _session_token(dashboard_password, expires),
+                        max_age=SESSION_MAX_AGE, path="/", httponly=True, samesite="Lax",
+                        secure=_is_secure(request))
+        return resp
+
+    async def dashboard_logout(request: web.Request) -> web.Response:
+        resp = web.Response(status=302, headers={"Location": "/dashboard/login"})
+        resp.set_cookie(DASHBOARD_COOKIE, "", max_age=0, path="/", httponly=True, samesite="Lax",
+                        secure=_is_secure(request))
+        return resp
 
     async def root(request: web.Request) -> web.Response:
         # Browsers opening the service URL land on the dashboard login instead of raw JSON.
         # Non-browser probes/scripts keep a data-free 200 (and /healthz stays the canonical
         # liveness endpoint). Valid owner credentials serve the dashboard directly here too.
-        if dashboard_password and _check_basic(request, dashboard_password):
+        if dashboard_password and _authenticated(request, dashboard_password):
             return await dashboard(request)
         accept = request.headers.get("Accept", "").lower()
         if dashboard_password and "text/html" in accept:
-            return web.Response(status=302, headers={"Location": "/dashboard"},
-                                text="Redirecting to /dashboard")
+            return web.Response(status=302, headers={"Location": "/dashboard/login"},
+                                text="Redirecting to /dashboard/login")
         if "application/json" in accept and "text/html" not in accept:
             state = "owner login required" if dashboard_password else "disabled: set DASHBOARD_PASSWORD"
             return web.json_response({"status": "ok", "dashboard": state})
@@ -138,7 +209,7 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
         """
         if not dashboard_password:
             return web.json_response({"error": "Dashboard disabled: set DASHBOARD_PASSWORD."}, status=503)
-        if not _check_basic(request, dashboard_password):
+        if not _authenticated(request, dashboard_password):
             return web.json_response({"error": "Authentication required"}, status=401,
                                      headers={"WWW-Authenticate": 'Basic realm="owner"'})
         if not hasattr(store, "list_proxies"):
@@ -219,6 +290,9 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
     app.router.add_get("/readyz", readyz)
     app.router.add_get("/", root)
     app.router.add_get("/dashboard", dashboard)
+    app.router.add_get("/dashboard/login", dashboard_login)
+    app.router.add_post("/dashboard/login", dashboard_login)
+    app.router.add_get("/dashboard/logout", dashboard_logout)
     app.router.add_get("/dashboard/proxies", proxies_api)
     app.router.add_post("/dashboard/proxies", proxies_api)
     app.router.add_delete("/dashboard/proxies", proxies_api)
@@ -253,7 +327,7 @@ h2{{margin-top:28px}}</style></head><body>
 <h1>Weibo → Telegram</h1>
 <p>Feeds: <b>{_e(s['feeds'])}</b> · Posts: <b>{_e(s['posts'])}</b> · Failed: <b>{_e(s['failed'])}</b> · Blocked: <b>{_e(s['blocked'])}</b></p>
 <p>Jobs by status: {_e(s['jobs'])}</p>
-<p><a href="#proxies">Proxies</a> · <a href="#feeds">Feeds</a> · <a href="#queue">Queue</a> · <a href="#uploads">Uploads</a> · <a href="#errors">Errors</a></p>
+<p><a href="#proxies">Proxies</a> · <a href="#feeds">Feeds</a> · <a href="#queue">Queue</a> · <a href="#uploads">Uploads</a> · <a href="#errors">Errors</a> · <a href="/dashboard/logout">Log out</a></p>
 <h2 id="proxies">Proxies</h2>
 <p>Saved proxies are tried automatically when the direct connection fails — for Weibo pages/downloads <b>and</b> for translation endpoints (Google/Edge/MyMemory), so a proxy with a different IP can bypass per-IP rate limits on Koyeb's shared egress.
 You can also add them from Telegram with <code>/addproxy</code>. Passwords are masked below; proxies are stored in MongoDB.</p>

@@ -25,7 +25,7 @@ Required: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`, `OWNER_USER_ID`, `MONGODB
 Optional: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (needed for MTProto large-file uploads),
 `WEIBO_COOKIE` (logged-in Weibo cookie, must contain `SUB=...` — optional for monitoring the latest posts, required for deep history, see below),
 `WEIBO_PROXY_FILE` (default `proxies.txt`), `WEIBO_PROXY_POOL` (default `proxy_pool.json`), `PORT` (default 8080),
-`DASHBOARD_PASSWORD` (enables the dashboard; user is `owner`), `LARGE_FILE_BACKEND` (`none` by default),
+`DASHBOARD_PASSWORD` (enables the dashboard; browser sign-in is password-only, Basic user `owner` still works for API/scripts), `LARGE_FILE_BACKEND` (`none` by default),
 `POLL_INTERVAL_SECONDS` (default 300), `DOWNLOAD_DIR`, `FFMPEG_PATH`, `FFPROBE_PATH`.
 
 Polling decides "new post" by **date/time first, list position never**: each feed keeps a watermark
@@ -71,7 +71,7 @@ Add saved proxies either way:
   `/delproxy <proxy-url>` to remove, `/checkproxy <proxy-url>` to live-test one in the background
   (latest-post API + video bytes; a passing proxy is auto-saved).
 - **Dashboard:** open the service URL (browsers redirect from `/` to `/dashboard`) or go straight to
-  `/dashboard`; log in as `owner` with `DASHBOARD_PASSWORD`. **Proxies** section — paste URLs (one per line)
+  `/dashboard`; sign in with `DASHBOARD_PASSWORD` (password-only page — no username asked). **Proxies** section — paste URLs (one per line)
   or upload a `.txt` file with the file picker, then **Add proxies**; remove with the per-row button.
   API equivalents: `GET/POST/DELETE /dashboard/proxies` (same owner Basic auth; POST accepts JSON
   `{text|url|proxies[]}`, form fields, an uploaded file part, or a raw text body). Credentials are
@@ -121,7 +121,7 @@ Add saved proxies either way:
 
 - Build: Dockerfile in repo root. Port: `PORT` (container binds `0.0.0.0`).
 - Health check: HTTP `GET /healthz` on the service port (liveness). Use `GET /readyz` for readiness (MongoDB + worker heartbeat).
-- Dashboard: open the service URL in a browser — `/` redirects to `/dashboard`, login `owner` / `DASHBOARD_PASSWORD`
+- Dashboard: open the service URL in a browser — `/` redirects to `/dashboard`, sign in with `DASHBOARD_PASSWORD` (password-only — no username asked)
   (set it in Koyeb env and redeploy if missing; the landing page says so too). Scripts/probes that don't send
   `Accept: text/html` still get a data-free 200 JSON/landing response at `/`, so root health probes keep passing.
 - Restart policy: automatic restart on failure. SIGTERM triggers a drain: in-flight job finishes, leases are released.
