@@ -1,5 +1,6 @@
 import asyncio
 import importlib.metadata as md
+import types
 
 import pytest
 
@@ -41,12 +42,21 @@ class FakeClient:
         self.stopped = 0
         self.calls = []
         self.fail = False
+        self.fail_get_chat = False
+        self.get_chat_calls = []
+        self.chat_obj = types.SimpleNamespace(id=-1001234567890)
 
     async def start(self):
         self.started += 1
 
     async def stop(self):
         self.stopped += 1
+
+    async def get_chat(self, chat_id):
+        self.get_chat_calls.append(chat_id)
+        if self.fail_get_chat:
+            raise RuntimeError("PEER_ID_INVALID")
+        return self.chat_obj
 
     async def send_video(self, chat_id, **kw):
         if self.fail:
@@ -63,7 +73,11 @@ def test_mtproto_send_video_passes_metadata_and_returns_ids(tmp_path):
     res = asyncio.run(up.send_video("-100", str(video), duration=3, width=1280, height=720, caption="cap", thumb=None))
     assert res == wk.UploadResult(message_id=4242, file_id="BQACAgF")
     chat, kw = fake.calls[0]
-    assert chat == "-100" and kw["supports_streaming"] is True and kw["duration"] == 3
+    # The numeric channel id is resolved to a peer object before sending
+    # (fresh MTProto sessions fail with PEER_ID_INVALID otherwise).
+    assert fake.get_chat_calls == ["-100"]
+    assert chat is fake.chat_obj
+    assert kw["supports_streaming"] is True and kw["duration"] == 3
     assert kw["width"] == 1280 and kw["height"] == 720 and kw["video"] == str(video)
 
 
@@ -130,3 +144,27 @@ def test_probe_returns_username_or_none(tmp_path):
     fake.me = types.SimpleNamespace(username="weibo_dl_bot")
     assert asyncio.run(up.probe()) == "weibo_dl_bot"
     assert fake.started == 1  # session started once, reused
+
+
+def test_peer_resolved_once_and_cached(tmp_path):
+    fake = FakeClient()
+    up = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 10)
+    kw = dict(duration=1, width=1, height=1, caption="", thumb=None)
+    asyncio.run(up.send_video("-1001234567890", str(video), **kw))
+    asyncio.run(up.send_video("-1001234567890", str(video), **kw))
+    assert fake.get_chat_calls == ["-1001234567890"]  # resolved once, then cached
+    assert all(call[0] is fake.chat_obj for call in fake.calls)
+
+
+def test_peer_fallback_to_raw_id_when_get_chat_fails(tmp_path):
+    fake = FakeClient()
+    fake.fail_get_chat = True  # no invoke() on the fake -> raw lookup also yields None
+    up = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 10)
+    res = asyncio.run(up.send_video("-1001234567890", str(video), duration=1, width=1,
+                                    height=1, caption="", thumb=None))
+    assert res.message_id == 4242
+    assert fake.calls[0][0] == "-1001234567890"  # last-resort: raw numeric id
