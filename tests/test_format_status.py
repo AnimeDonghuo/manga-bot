@@ -448,8 +448,8 @@ def test_edit_and_answer_callback_api_fields():
 
 def test_short_error_mtproto_hints():
     from bot import _short_error
-    assert "LARGE_FILE_BACKEND=mtproto" in _short_error(
-        "file exceeds 50 MB and LARGE_FILE_BACKEND is not mtproto")
+    hint = _short_error("file exceeds 50 MB and LARGE_FILE_BACKEND is not mtproto")
+    assert "MTProto OFF" in hint and "/about" in hint
     assert "MTProto upload failed" in _short_error("MTProto upload failed: AUTH_KEY_DUPLICATED")
     assert "too large" in _short_error("file is 999 bytes; Bot API limit is 52428800 bytes")
 
@@ -467,6 +467,16 @@ async def test_about_shows_mtproto_state(bot_env, backend, needle):
     assert needle in out
     if backend == "none":
         assert "TELEGRAM_API_ID/HASH" in out
+
+
+@pytest.mark.asyncio
+async def test_about_detects_partial_mtproto_setup(bot_env):
+    # Credentials present but LARGE_FILE_BACKEND missing: /about must say exactly that.
+    _router, store = bot_env
+    router = CommandRouter(Context(store=store, tg=None, supervisor=None, owner_user_id=OWNER,
+                                   large_file_backend="none", mtproto_ready=True))
+    out = await router.handle_message(msg("/about"))
+    assert "MTProto OFF" in out and "Just add" in out and "LARGE_FILE_BACKEND=mtproto" in out
 
 
 def test_parse_post_datetime_values():

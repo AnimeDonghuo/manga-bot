@@ -81,13 +81,20 @@ class App:
         else:
             self._mtproto = None
             self._uploader = bot_api  # files over 50 MB are then recorded as blocked
-            log.info("mtproto: disabled (LARGE_FILE_BACKEND=%s) - files over 50 MB will be "
-                     "blocked. To enable: set LARGE_FILE_BACKEND=mtproto and "
-                     "TELEGRAM_API_ID + TELEGRAM_API_HASH (create an app at "
-                     "my.telegram.org/apps), then redeploy.",
-                     self.s.large_file_backend)
+            if self.s.api_id and self.s.api_hash:
+                log.warning("mtproto: TELEGRAM_API_ID/HASH are set but LARGE_FILE_BACKEND=%s - "
+                            "MTProto is still OFF. Set LARGE_FILE_BACKEND=mtproto and redeploy "
+                            "to enable it; until then files over 50 MB are blocked.",
+                            self.s.large_file_backend)
+            else:
+                log.info("mtproto: disabled (LARGE_FILE_BACKEND=%s) - files over 50 MB will be "
+                         "blocked. To enable: set LARGE_FILE_BACKEND=mtproto and "
+                         "TELEGRAM_API_ID + TELEGRAM_API_HASH (create an app at "
+                         "my.telegram.org/apps), then redeploy.",
+                         self.s.large_file_backend)
         self.router = CommandRouter(Context(store=self.store, tg=self.tg, supervisor=self, owner_user_id=self.s.owner_user_id,
                                             large_file_backend=self.s.large_file_backend,
+                                            mtproto_ready=bool(self.s.api_id and self.s.api_hash),
                                             weibo_cookie=getattr(self.s, "weibo_cookie", "") or ""))
         self._start_worker_generation()
         self.tasks.append(asyncio.create_task(self._telegram_loop(), name="telegram"))

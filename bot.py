@@ -101,6 +101,7 @@ class Context:
     supervisor: Supervisor | None
     owner_user_id: int
     large_file_backend: str = "none"
+    mtproto_ready: bool = False  # TELEGRAM_API_ID/HASH present (for precise /about diagnostics)
     weibo_cookie: str = ""  # forwarded to proxy checks so the test matches production auth
 
 
@@ -281,6 +282,9 @@ class CommandRouter:
     async def cmd_about(self, _m: dict[str, Any], _a: list[str]) -> str:
         if self.ctx.large_file_backend == "mtproto":
             large = "MTProto ON (bot session; files over 50 MB via MTProto)"
+        elif getattr(self.ctx, "mtproto_ready", False):
+            large = ("MTProto OFF - but TELEGRAM_API_ID/HASH are set! Just add "
+                     "LARGE_FILE_BACKEND=mtproto on the server, redeploy, then /redo")
         else:
             large = ("MTProto OFF - set LARGE_FILE_BACKEND=mtproto + TELEGRAM_API_ID/HASH "
                      "on the server (my.telegram.org/apps), then redeploy + /redo")
@@ -549,7 +553,7 @@ def _short_error(error: Any) -> str:
     text = str(error).splitlines()[0].strip()
     low = text.lower()
     if "large_file_backend is not mtproto" in low:
-        return "too large (>50MB) \u2014 MTProto OFF; set LARGE_FILE_BACKEND=mtproto, then /redo"
+        return "too large (>50MB) \u2014 MTProto OFF (see /about), then /redo"
     if "mtproto upload failed" in low or "mtproto upload returned" in low:
         return "MTProto upload failed \u2014 check server logs (TELEGRAM_API_ID/HASH?)"
     if "bot api limit" in low or ("exceeds" in low and "limit" in low):
