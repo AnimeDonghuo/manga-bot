@@ -5,10 +5,12 @@ Text is never cleaned: ``text_raw`` is stored and sent exactly as Weibo returned
 from __future__ import annotations
 
 import asyncio
+import html as _html_lib
 import logging
 import re
 import urllib.parse
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from typing import Any, Callable
 
 import httpx
@@ -85,6 +87,11 @@ def _utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
+def utf16_len(s: str) -> int:
+    """Length in UTF-16 code units (how Telegram counts message/caption limits)."""
+    return _utf16_len(s)
+
+
 def _cut_index(s: str, limit: int) -> int:
     # largest prefix length whose UTF-16 length <= limit
     lo, hi = 0, len(s)
@@ -111,7 +118,9 @@ class Post:
     bid: str               # short id used in URLs
     uid: str
     created_at: str
-    text_raw: str          # exact Weibo text, never modified
+    text_raw: str          # exact Weibo text when the API provides it; otherwise Telegram-HTML
+                           # converted from the API's HTML `text` field (see text_parse_mode)
+    text_parse_mode: str | None = None  # "HTML" when text_raw is Telegram HTML with embedded links
     image_urls: list[str] = field(default_factory=list)
     has_video: bool = False
 
@@ -177,6 +186,207 @@ def _has_video(mblog: dict[str, Any]) -> bool:
     retweeted = mblog.get("retweeted_status")
     return isinstance(retweeted, dict) and _has_video(retweeted)
 
+class _WeiboHTMLToTelegram(HTMLParser):
+    """Convert a Weibo mblog ``text`` HTML body to Telegram-flavoured HTML.
+
+    Keeps links as embedded <a href>text</a> exactly as in the post (topic links, video-card
+    links), unwraps spans/other tags to their text, turns emoji <img alt="[x]"> into the alt
+    text, <br> into newlines, and escapes everything else so Telegram renders it as text.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._link_stack: list[str | None] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        if tag == "a":
+            href = (attr.get("href") or "").strip()
+            if href.startswith("/") and not href.startswith("//"):
+                href = "https://m.weibo.cn" + href
+            if href.lower().startswith(("http://", "https://")):
+                self._link_stack.append(href)
+                self.parts.append(f'<a href="{_html_lib.escape(href, quote=True)}">')
+            else:
+                self._link_stack.append(None)
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag == "img":
+            alt = attr.get("alt")
+            if alt:
+                self.parts.append(_html_lib.escape(alt, quote=False))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag == "a":
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._link_stack:
+            if self._link_stack.pop() is not None:
+                self.parts.append("</a>")
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(_html_lib.escape(data, quote=False))
+
+
+def html_to_telegram_html(raw_html: str) -> str:
+    """Weibo HTML ``text`` -> clean Telegram HTML (embedded links, no span/img markup)."""
+    parser = _WeiboHTMLToTelegram()
+    try:
+        parser.feed(raw_html or "")
+        parser.close()
+    except Exception:  # noqa: BLE001 - converter must never break ingestion; fall back to raw
+        return _html_lib.escape(raw_html or "", quote=False)
+    text = "".join(parser.parts).replace("\u200b", "")
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def html_to_plain_text(raw_html: str) -> str:
+    """Weibo HTML (or our Telegram HTML) -> readable plain text: tags stripped, links keep
+    their visible text, emoji alt text kept. Used for previews/captions fallback."""
+    if "<" not in (raw_html or ""):
+        return raw_html or ""
+    # Reuse the converter, then drop the <a> tags it kept.
+    converter = _WeiboHTMLToTelegram()
+    try:
+        converter.feed(raw_html)
+        converter.close()
+    except Exception:  # noqa: BLE001
+        return re.sub(r"<[^>]+>", "", raw_html)
+    text = "".join(converter.parts).replace("\u200b", "")
+    text = re.sub(r"</?a\b[^>]*>", "", text)
+    text = _html_lib.unescape(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+_TAG_TOKEN_RE = re.compile(r"<[^>]+>|[^<]+")
+
+
+def _tag_name(token: str) -> tuple[str, bool]:
+    """(name, is_closing) for a tag token like <a href=..> / </a> / <br>."""
+    m = re.match(r"</?\s*([A-Za-z][A-Za-z0-9]*)", token)
+    if not m:
+        return "", False
+    return m.group(1).lower(), token.startswith("</")
+
+
+def split_telegram_html(html_text: str, limit: int = TELEGRAM_TEXT_LIMIT_UTF16) -> list[str]:
+    """Split Telegram HTML into <=limit chunks without breaking tags: chunks are balanced
+    (open tags closed at chunk end and reopened at the next chunk start)."""
+    tokens = _TAG_TOKEN_RE.findall(html_text or "")
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    stack: list[tuple[str, str]] = []  # (tag name, raw opening token) currently open
+
+    def closing_len(open_stack: list[tuple[str, str]]) -> int:
+        return sum(len(name) + 3 for name, _ in open_stack)  # "</name>"
+
+    def flush() -> None:
+        nonlocal current, current_len
+        if current:
+            chunks.append("".join(current) + "".join(f"</{n}>" for n, _ in reversed(stack)))
+        current = [raw for _, raw in stack]
+        current_len = sum(_utf16_len(raw) for raw in current)
+
+    for token in tokens:
+        if token.startswith("<"):
+            name, closing = _tag_name(token)
+            self_closing = token.rstrip().endswith("/>") or name in ("br", "img", "hr")
+            new_stack = list(stack)
+            if closing:
+                # pop matching open tag (and anything above it, defensively)
+                for i in range(len(new_stack) - 1, -1, -1):
+                    if new_stack[i][0] == name:
+                        del new_stack[i:]
+                        break
+            elif name and not self_closing:
+                new_stack.append((name, token))
+            needed = _utf16_len(token) + closing_len(new_stack)
+            if current_len + needed > limit and any(_utf16_len(x) for x in current) and len(current) > len(stack):
+                flush()
+            current.append(token)
+            current_len += _utf16_len(token)
+            stack = new_stack
+        else:
+            # text run: hard-split if a single run exceeds the budget
+            while token:
+                budget = limit - current_len - closing_len(stack)
+                if budget <= 0 and len(current) > len(stack):
+                    flush()
+                    budget = limit - current_len - closing_len(stack)
+                if _utf16_len(token) <= budget:
+                    current.append(token)
+                    current_len += _utf16_len(token)
+                    token = ""
+                else:
+                    cut = _cut_index(token, max(1, budget))
+                    piece, token = token[:cut], token[cut:]
+                    current.append(piece)
+                    current_len += _utf16_len(piece)
+                    if token:
+                        flush()
+    flush_tail = "".join(current)
+    if flush_tail or not chunks:
+        chunks.append(flush_tail + "".join(f"</{n}>" for n, _ in reversed(stack)))
+    return [c for c in chunks if c] or [""]
+
+
+def truncate_telegram_html(html_text: str, limit: int) -> str:
+    """Truncate Telegram HTML to <=limit UTF-16 units, tag-balanced, with a trailing ellipsis."""
+    if limit <= 0:
+        return ""
+    if _utf16_len(html_text or "") <= limit:
+        return html_text or ""
+    budget = max(0, limit - 1)  # reserve room for the ellipsis
+    out: list[str] = []
+    stack: list[tuple[str, str]] = []
+    used = 0
+    for token in _TAG_TOKEN_RE.findall(html_text or ""):
+        if token.startswith("<"):
+            name, closing = _tag_name(token)
+            self_closing = token.rstrip().endswith("/>") or name in ("br", "img", "hr")
+            new_stack = list(stack)
+            if closing:
+                for i in range(len(new_stack) - 1, -1, -1):
+                    if new_stack[i][0] == name:
+                        del new_stack[i:]
+                        break
+            elif name and not self_closing:
+                new_stack.append((name, token))
+            reserve = sum(len(n) + 3 for n, _ in new_stack)
+            if used + _utf16_len(token) + reserve > budget:
+                break
+            out.append(token)
+            used += _utf16_len(token)
+            stack = new_stack
+        else:
+            reserve = sum(len(n) + 3 for n, _ in stack)
+            room = budget - used - reserve
+            if room <= 0:
+                break
+            if _utf16_len(token) > room:
+                token = token[:_cut_index(token, room)]
+            out.append(token)
+            used += _utf16_len(token)
+            if _utf16_len(token) >= room:
+                break
+    return "".join(out).rstrip() + "…" + "".join(f"</{n}>" for n, _ in reversed(stack))
+
+
+def truncate_plain(text: str, limit: int) -> str:
+    """Truncate plain text to <=limit UTF-16 units with a trailing ellipsis."""
+    if limit <= 0:
+        return ""
+    if _utf16_len(text or "") <= limit:
+        return text or ""
+    cut = _cut_index(text, max(0, limit - 1))
+    return text[:cut].rstrip() + "…"
+
+
 
 def parse_mblog(mblog: dict[str, Any], uid: str) -> Post:
     post_id = str(mblog.get("id") or mblog.get("mid") or mblog.get("idstr") or "")
@@ -187,12 +397,25 @@ def parse_mblog(mblog: dict[str, Any], uid: str) -> Post:
         retweeted = mblog.get("retweeted_status")
         if isinstance(retweeted, dict):  # repost of an image post: outer mblog has no pics of its own
             pics = _pic_urls(retweeted)
+    raw_text = mblog.get("text_raw") if isinstance(mblog.get("text_raw"), str) else None
+    if raw_text:
+        # API provided plain text: keep it exactly as before.
+        text_raw, text_parse_mode = raw_text, None
+    else:
+        # No usable text_raw (common on current mobile API): the HTML `text` field is the post.
+        # Convert it to clean Telegram HTML with links embedded as in the post, instead of
+        # dumping raw <a>/<span> markup into the channel.
+        html_text = mblog.get("text") if isinstance(mblog.get("text"), str) else ""
+        converted = html_to_telegram_html(html_text) if html_text else ""
+        text_raw = converted or (raw_text or "")
+        text_parse_mode = "HTML" if converted else None
     return Post(
         post_id=post_id,
         bid=str(mblog.get("bid") or mblog.get("mblogid") or post_id),
         uid=uid,
         created_at=str(mblog.get("created_at") or ""),
-        text_raw=mblog.get("text_raw") if isinstance(mblog.get("text_raw"), str) else str(mblog.get("text") or ""),
+        text_raw=text_raw,
+        text_parse_mode=text_parse_mode,
         image_urls=pics,
         has_video=_has_video(mblog),
     )

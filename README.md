@@ -73,6 +73,12 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
 
 - `/redo` pages through history, enqueues missing work and resumes failed/blocked jobs. Uploaded items are skipped.
   `--force` explicitly re-sends everything for that feed (duplicates in the channel are expected in that case).
+- `/status` shows a readable summary (emoji counts, jobs grouped by post with a text preview, human
+  error hints); `/status <post-id>` or `/status <job-id>` shows the full detail for one job.
+- Posts are sent as clean formatted text: when the mobile API omits `text_raw`, its HTML `text` is
+  converted so links stay **embedded as hyperlinks** exactly as in the post (no raw `<a>`/`<span>`
+  markup). Video captions follow leech-bot style — `[720p]` quality + the original post text
+  (links embedded) + the source URL last, truncated to Telegram's 1024-char caption limit.
 - Non-owner messages get no reply and no data; the attempt is logged by user ID only.
 
 ## Koyeb

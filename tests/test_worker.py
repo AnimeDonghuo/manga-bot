@@ -18,6 +18,7 @@ from test_media import make_video  # noqa: F401  (helper reuse)
 class FakeTg:
     def __init__(self):
         self.texts = []
+        self.parse_modes = []
         self.photos = []
         self.docs = []
         self._mid = 100
@@ -26,7 +27,8 @@ class FakeTg:
         self._mid += 1
         return self._mid
 
-    async def send_texts(self, chat, chunks):
+    async def send_texts(self, chat, chunks, parse_mode=None):
+        self.parse_modes.append(parse_mode)
         ids = []
         for c in chunks:
             self.texts.append(c)
@@ -47,13 +49,13 @@ class FakeUploader:
         self.sent = []
         self.max_bytes = limit
 
-    async def send_video(self, chat, path, *, duration, width, height, caption, thumb):
+    async def send_video(self, chat, path, *, duration, width, height, caption, thumb, parse_mode=None):
         size = os.path.getsize(path)
         if self.max_bytes is not None and size > self.max_bytes:
             raise FileTooLargeForBotApi(f"file is {size} bytes", permanent=True)
         thumb_magic = open(thumb, "rb").read(3) if thumb else b""
         self.sent.append({"path": path, "duration": duration, "width": width, "height": height,
-                          "caption": caption, "thumb": thumb, "size": size, "thumb_magic": thumb_magic,
+                          "caption": caption, "thumb": thumb, "parse_mode": parse_mode, "size": size, "thumb_magic": thumb_magic,
                           "thumb_size": os.path.getsize(thumb) if thumb else 0})
         return wk.UploadResult(message_id=len(self.sent) + 500, file_id=f"file{len(self.sent)}")
 
@@ -252,7 +254,7 @@ def test_permanent_telegram_error_blocks_instead_of_retrying_forever(world):
     from telegram_api import TelegramError
 
     class BadTg(FakeTg):
-        async def send_texts(self, chat, chunks):
+        async def send_texts(self, chat, chunks, parse_mode=None):
             raise TelegramError("sendMessage failed (400): chat not found", code=400, permanent=True)
 
     world.tg = BadTg()
@@ -266,7 +268,7 @@ def test_permanent_telegram_error_blocks_instead_of_retrying_forever(world):
 
 def test_transient_failure_retries_with_backoff(world):
     class FlakyTg(FakeTg):
-        async def send_texts(self, chat, chunks):
+        async def send_texts(self, chat, chunks, parse_mode=None):
             raise RuntimeError("temporary network glitch")
 
     world.tg = FlakyTg()

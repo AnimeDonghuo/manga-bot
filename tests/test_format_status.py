@@ -1,0 +1,274 @@
+"""Post-format fixes: clean text with embedded links, [720p] video captions with the
+original post text, and a readable leech-bot-style /status."""
+import asyncio
+import os
+
+import mongomock
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+import store as st
+import weibo
+import worker as wk
+from bot import CommandRouter, Context
+from conftest import needs_ffmpeg
+from proxy_pool import ProxySelector
+from store import Store
+from telegram_api import TelegramClient
+from test_worker import FakeTg, FakeUploader, _fake_video_world, run
+
+TOKEN = "123456789:AAFakeTokenForTestingOnly_abcdefghijk"
+
+# Shape of the mobile-API posts that used to dump raw markup into the channel.
+SCREENSHOT_HTML = (
+    '<a href="https://m.weibo.cn/search?containerid=x%26q%3D%23t%23"><span class="url-text">#话题#</span></a> '
+    '全新片尾曲已经上线啦 '
+    '<a href="https://video.weibo.com/show?fid=1034:5380364613648431"><span class="url-icon">'
+    '<img src="https://h5.sinaimg.cn/upload/x.png"></span><span class="url-text">官微的微博视频</span></a> '
+    '快来听 <img alt="[doge]" src="https://face.t.sinajs.cn/doge.jpg">'
+)
+
+
+# --------------------------------------------------------------------- conversion
+
+def test_html_post_text_becomes_clean_telegram_html_with_embedded_links():
+    out = weibo.html_to_telegram_html(SCREENSHOT_HTML)
+    assert '<a href="https://m.weibo.cn/search?containerid=x%26q%3D%23t%23">#话题#</a>' in out
+    assert '<a href="https://video.weibo.com/show?fid=1034:5380364613648431">官微的微博视频</a>' in out
+    assert "[doge]" in out
+    for junk in ("<span", "class=", "<img", "sinaimg", "url-text"):
+        assert junk not in out
+
+
+def test_parse_mblog_html_fallback_marks_parse_mode():
+    post = weibo.parse_mblog({"id": 5, "text": SCREENSHOT_HTML}, "7453780346")
+    assert post.text_parse_mode == "HTML"
+    assert post.text_raw.startswith('<a href="https://m.weibo.cn/search?')
+    assert "<span" not in post.text_raw
+
+
+def test_parse_mblog_text_raw_stays_exact_plain():
+    post = weibo.parse_mblog({"id": 5, "text": "<b>html</b>", "text_raw": "exact  text\n\n🎬"}, "7453780346")
+    assert post.text_raw == "exact  text\n\n🎬"
+    assert post.text_parse_mode is None
+
+
+def test_split_and_truncate_keep_tags_balanced():
+    html_text = weibo.html_to_telegram_html(SCREENSHOT_HTML) * 100
+    chunks = weibo.split_telegram_html(html_text, limit=120)
+    assert len(chunks) > 5
+    for chunk in chunks:
+        assert weibo.utf16_len(chunk) <= 120
+        assert chunk.count("<a ") == chunk.count("</a>"), chunk
+        assert "<span" not in chunk
+    short = weibo.truncate_telegram_html(html_text, 100)
+    assert weibo.utf16_len(short) <= 100
+    assert short.count("<a ") == short.count("</a>")
+    assert "…" in short
+
+
+def test_plain_text_helpers():
+    assert weibo.html_to_plain_text(SCREENSHOT_HTML).startswith("#话题# 全新片尾曲已经上线啦 官微的微博视频")
+    assert weibo.truncate_plain("abcdef", 10) == "abcdef"
+    assert weibo.utf16_len(weibo.truncate_plain("🎬" * 50, 10)) <= 10
+
+
+def test_save_post_duplicate_refreshes_text_and_parse_mode():
+    store = Store(mongomock.MongoClient()["db"])
+    store.ensure_indexes()
+    plain = weibo.Post(post_id="9", bid="b9", uid="7453780346", created_at="", text_raw="<a>x</a>")
+    assert store.save_post(plain) is True
+    fixed = weibo.Post(post_id="9", bid="b9", uid="7453780346", created_at="",
+                       text_raw=weibo.html_to_telegram_html(SCREENSHOT_HTML), text_parse_mode="HTML")
+    assert store.save_post(fixed) is False
+    stored = store.get_post("7453780346", "9")
+    assert stored["text_parse_mode"] == "HTML"
+    assert "<span" not in stored["text_raw"]
+
+
+# ------------------------------------------------------------------ worker sending
+
+@pytest.fixture
+def world(tmp_path):
+    store = Store(mongomock.MongoClient()["pipe"])
+    store.ensure_indexes()
+    deps = wk.Deps(store=store, blobs=wk.MemoryBlobStore(), tg=FakeTg(), uploader=FakeUploader(),
+                   selector=ProxySelector(str(tmp_path / "none.json")), channel_id="-100777",
+                   download_dir=str(tmp_path / "dl"), ffmpeg="ffmpeg", ffprobe="ffprobe")
+    return deps
+
+
+def html_post(pid="42"):
+    return weibo.parse_mblog({"id": int(pid), "bid": "b" + pid, "text": SCREENSHOT_HTML}, "7453780346")
+
+
+def test_text_job_sends_html_with_parse_mode(world):
+    w = wk.Worker(world, "w")
+    world.store.save_post(html_post())
+    world.store.enqueue("7453780346", "42", "text", {})
+    run(w.run_once())
+    assert world.tg.parse_modes == ["HTML"]
+    sent = world.tg.texts[0]
+    assert '<a href="https://video.weibo.com/show?fid=1034:5380364613648431">官微的微博视频</a>' in sent
+    assert "<span" not in sent and "class=" not in sent
+
+
+def test_text_job_plain_post_stays_plain(world):
+    w = wk.Worker(world, "w")
+    post = weibo.Post(post_id="43", bid="b43", uid="7453780346", created_at="", text_raw="plain  exact 🎬")
+    world.store.save_post(post)
+    world.store.enqueue("7453780346", "43", "text", {})
+    run(w.run_once())
+    assert world.tg.parse_modes == [None]
+    assert world.tg.texts == ["plain  exact 🎬"]
+
+
+def _run_video(world, monkeypatch, tmp_path, post_obj):
+    _fake_video_world(world, "ffmpeg", tmp_path, monkeypatch)
+    w = wk.Worker(world, "w1")
+    world.store.save_post(post_obj)
+    world.store.enqueue("7453780346", post_obj.post_id, "resolve", {"post_url": post_obj.url})
+    while run(w.run_once()):
+        pass
+    return world.uploader.sent[0]
+
+
+@needs_ffmpeg
+def test_video_caption_has_quality_and_original_html_text(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    sent = _run_video(world, monkeypatch, tmp_path, html_post("5379987788267776"))
+    caption = sent["caption"]
+    assert sent["parse_mode"] == "HTML"
+    assert caption.startswith("[720p] ")
+    assert '<a href="https://m.weibo.cn/search?containerid=x%26q%3D%23t%23">#话题#</a>' in caption
+    assert caption.endswith("https://weibo.com/7453780346/b5379987788267776")
+    assert weibo.utf16_len(caption) <= 1024
+
+
+@needs_ffmpeg
+def test_video_caption_plain_post(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    post = weibo.Post(post_id="88", bid="b88", uid="7453780346", created_at="",
+                      text_raw="原文本 exactly 🎬", has_video=True)
+    sent = _run_video(world, monkeypatch, tmp_path, post)
+    assert sent["parse_mode"] is None
+    assert sent["caption"] == "[720p] 原文本 exactly 🎬\nhttps://weibo.com/7453780346/b88"
+
+
+@needs_ffmpeg
+def test_video_caption_truncated_to_telegram_limit(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    post = weibo.parse_mblog({"id": 99, "bid": "b99", "text": SCREENSHOT_HTML * 60}, "7453780346")
+    sent = _run_video(world, monkeypatch, tmp_path, post)
+    assert weibo.utf16_len(sent["caption"]) <= 1024
+    assert sent["caption"].count("<a ") == sent["caption"].count("</a>")
+    assert sent["caption"].endswith(post.url)
+
+
+# --------------------------------------------------------------- Telegram API fields
+
+async def _server(handler):
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handler)
+    server = TestServer(app)
+    await server.start_server()
+    return server
+
+
+def test_send_text_and_video_carry_parse_mode(tmp_path):
+    seen = {}
+
+    async def handler(request):
+        if request.path.endswith("/sendMessage"):
+            seen["message"] = await request.json()
+            return web.json_response({"ok": True, "result": {"message_id": 11}})
+        if request.path.endswith("/sendVideo"):
+            reader = await request.multipart()
+            fields = {}
+            async for part in reader:
+                if not part.filename:
+                    fields[part.name] = await part.text()
+            seen["video"] = fields
+            return web.json_response({"ok": True, "result": {"message_id": 12, "video": {"file_id": "F1"}}})
+        return web.json_response({"ok": False}, status=404)
+
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"\x00" * 2048)
+
+    async def go():
+        server = await _server(handler)
+        try:
+            base = str(server.make_url("")).rstrip("/")
+            async with TelegramClient(TOKEN, api_base=base) as tg:
+                await tg.send_text("-100", '<a href="https://x">t</a>', parse_mode="HTML")
+                await tg.send_video("-100", str(video), duration=3, width=1280, height=720,
+                                    caption="[720p] t", parse_mode="HTML")
+        finally:
+            await server.close()
+
+    run(go())
+    assert seen["message"]["parse_mode"] == "HTML"
+    assert seen["video"]["parse_mode"] == "HTML"
+
+
+# ------------------------------------------------------------------------ /status
+
+OWNER = 1001
+
+
+def msg(text, user=OWNER):
+    return {"text": text, "from": {"id": user}, "chat": {"id": user}}
+
+
+@pytest.fixture
+def bot_env():
+    store = Store(mongomock.MongoClient()["bot"])
+    store.ensure_indexes()
+    router = CommandRouter(Context(store=store, tg=None, supervisor=None, owner_user_id=OWNER))
+    return router, store
+
+
+def _seed_status_jobs(store):
+    post = html_post("5380375116776595")
+    store.save_post(post)
+    store.enqueue("7453780346", "5380375116776595", "video:720p25-avc1",
+                  {"label": "720p25 avc1 (mp4_720p)", "height": 720, "post_url": post.url})
+    store.enqueue("7453780346", "5380375116776595", "video:480p25-avc1",
+                  {"label": "480p25 avc1 (mp4_hd)", "height": 480, "post_url": post.url})
+    store.enqueue("7453780346", "5380375116776595", "images", {})
+    store.update_job("7453780346:5380375116776595:video:720p25-avc1", None, status=st.DONE,
+                     tg_message_id=4242, size_bytes=42_000_000, duration=168, attempts=1)
+    store.update_job("7453780346:5380375116776595:video:480p25-avc1", None, status=st.BLOCKED,
+                     attempts=3, error="file is 999 bytes; Bot API limit is 52428800 bytes")
+    store.update_job("7453780346:5380375116776595:images", None, status=st.BLOCKED,
+                     attempts=1, error="Weibo timeline API returned ok=-100: visitor required")
+
+
+@pytest.mark.asyncio
+async def test_status_overview_is_readable(bot_env):
+    router, store = bot_env
+    _seed_status_jobs(store)
+    out = await router.handle_message(msg("/status"))
+    assert "📊" in out and "✅ 1 done" in out and "🚫 2 blocked" in out
+    assert "🎬 Video [720p]" in out and "🎬 Video [480p]" in out
+    assert "🖼 Images" in out
+    assert "40.1 MB" in out and "2:48" in out and "msg #4242" in out
+    assert "too large (>50MB)" in out
+    assert "Weibo login/IP wall" in out
+    assert "#话题#" in out  # post preview, HTML stripped
+    assert "attempts=" not in out  # no raw job-dump lines anymore
+    assert "5380375116776595:video" not in out
+
+
+@pytest.mark.asyncio
+async def test_status_detail_keeps_full_id_and_status(bot_env):
+    router, store = bot_env
+    _seed_status_jobs(store)
+    detail = await router.handle_message(msg("/status 7453780346:5380375116776595:video:480p25-avc1"))
+    assert "7453780346:5380375116776595:video:480p25-avc1" in detail
+    assert "status: blocked" in detail
+    assert "🎬 Video [480p]" in detail
+    assert "too large (>50MB)" in detail
+    by_post = await router.handle_message(msg("/status 5380375116776595"))
+    assert "status: done" in by_post and "status: blocked" in by_post

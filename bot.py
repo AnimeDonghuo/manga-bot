@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -164,7 +165,7 @@ class CommandRouter:
             rows = self.ctx.store.recent_jobs(limit=20)
             if not rows:
                 return "No jobs yet."
-            return "\n".join(_job_line(r) for r in rows)
+            return _status_overview(self.ctx.store, rows)
         if len(args) != 1:
             return "Usage: /status [id]"
         key = args[0]
@@ -176,7 +177,7 @@ class CommandRouter:
         jobs = self.ctx.store.jobs_by_post_id(key)
         if not jobs:
             return f"No jobs for post {key}."
-        return "\n".join(_job_detail(j) for j in jobs)[:REPLY_LIMIT]
+        return "\n\n".join(_job_detail(j) for j in jobs)[:REPLY_LIMIT]
 
     async def cmd_redo(self, _m: dict[str, Any], args: list[str]) -> str:
         force = "--force" in args
@@ -310,15 +311,165 @@ class CommandRouter:
             log.exception("failed to report proxy check result")
 
 
+UNKNOWN_EMOJI = "\u2754"
+STATUS_EMOJI = {"done": "\u2705", "queued": "\u23f3", "running": "\U0001f504",
+              "downloaded": "\u2b07\ufe0f", "uploading": "\u2b06\ufe0f",
+              "failed": "\u274c", "blocked": "\U0001f6ab"}
+
+
+def _fmt_bytes(n: Any) -> str:
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def _fmt_duration(sec: Any) -> str:
+    try:
+        sec = int(round(float(sec)))
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _quality_label(j: dict[str, Any]) -> str | None:
+    """[720p]-style quality tag from height/label/rendition key, e.g. for video jobs."""
+    for src in (j.get("height"), j.get("label"), j.get("rendition_key"), j.get("kind", "")):
+        if src:
+            m = re.search(r"(\d+)p", str(src))
+            if m:
+                return f"[{m.group(1)}p]"
+    return None
+
+
+def _job_title(j: dict[str, Any]) -> str:
+    kind = str(j.get("kind") or "?")
+    if kind.startswith("video:"):
+        q = _quality_label(j)
+        return f"\U0001f3ac Video {q}" if q else "\U0001f3ac Video"
+    if kind == "images":
+        total = len(j.get("image_urls") or [])
+        sent = int(j.get("sent_images") or 0)
+        return f"\U0001f5bc Images {sent}/{total}" if total else "\U0001f5bc Images"
+    if kind == "text":
+        return "\U0001f4dd Text"
+    if kind == "resolve":
+        return "\U0001f50d Resolve video"
+    return f"\U0001f4e6 {kind}"
+
+
+def _short_error(error: Any) -> str:
+    """Human one-liner for a stored job error (full detail stays in /status <job-id>)."""
+    if not error:
+        return ""
+    text = str(error).splitlines()[0].strip()
+    low = text.lower()
+    if "bot api limit" in low or ("exceeds" in low and "limit" in low):
+        return "too large (>50MB) \u2014 enable MTProto, then /redo"
+    if "no audio" in low:
+        return "no audio track to pair"
+    if "chat not found" in low:
+        return "channel not found (check TELEGRAM_CHANNEL_ID)"
+    if "ok=-100" in text or "timeline unavailable" in low:
+        return "Weibo login/IP wall \u2014 see /rss"
+    return weibo.truncate_plain(weibo.html_to_plain_text(text), 80)
+
+
 def _job_line(j: dict[str, Any]) -> str:
-    return f"{j['_id']} {j['status']} attempts={j.get('attempts', 0)}"
+    status = str(j.get("status") or "?")
+    parts = [f"{STATUS_EMOJI.get(status, UNKNOWN_EMOJI)} {_job_title(j)}", status]
+    size = _fmt_bytes(j.get("size_bytes"))
+    if size:
+        parts.append(size)
+    dur = _fmt_duration(j.get("duration"))
+    if dur:
+        parts.append(dur)
+    attempts = int(j.get("attempts") or 0)
+    if attempts > 1 or status in ("failed", "blocked"):
+        parts.append(f"tries {attempts}")
+    if status in ("failed", "blocked") and j.get("error"):
+        parts.append(_short_error(j["error"]))
+    if status == "done" and j.get("tg_message_id"):
+        parts.append(f"msg #{j['tg_message_id']}")
+    return weibo.truncate_plain(" \u00b7 ".join(parts), 120)
+
+
+def _post_preview(store: Any, uid: Any, post_id: Any) -> str:
+    try:
+        post = store.get_post(uid, post_id) or {}
+    except Exception:  # noqa: BLE001 - preview is decorative
+        return ""
+    text = str(post.get("text_raw") or "")
+    if post.get("text_parse_mode") == "HTML":
+        text = weibo.html_to_plain_text(text)
+    text = " ".join(text.split())
+    return weibo.truncate_plain(text, 48) if text else ""
+
+
+def _status_overview(store: Any, rows: list[dict[str, Any]]) -> str:
+    """Leech-bot-style status: emoji summary header, then jobs grouped by post."""
+    try:
+        counts = (store.stats() or {}).get("jobs") or {}
+    except Exception:  # noqa: BLE001
+        counts = {}
+    order = ["done", "queued", "running", "downloaded", "uploading", "failed", "blocked"]
+    summary = " \u00b7 ".join(f"{STATUS_EMOJI[s]} {counts.get(s, 0)} {s}" for s in order if counts.get(s, 0))
+    lines = [f"\U0001f4ca Tasks \u2014 {summary}" if summary else "\U0001f4ca Latest tasks:"]
+    groups: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    for r in rows:
+        groups.setdefault((r.get("uid"), r.get("post_id")), []).append(r)
+    for (uid, post_id), jobs in groups.items():
+        preview = _post_preview(store, uid, post_id)
+        head = f"\U0001f4c1 Post \u2026{str(post_id)[-6:]}"
+        lines.append(head + (f" \u2014 {preview}" if preview else ""))
+        lines += [f"  {_job_line(j)}" for j in jobs]
+    lines.append("\nDetail: /status <post-id> or /status <job-id>")
+    return "\n".join(lines)[:REPLY_LIMIT]
 
 
 def _job_detail(j: dict[str, Any]) -> str:
-    fields = ["status", "label", "attempts", "error", "size_bytes", "duration", "width", "height", "fps",
-              "codec", "sha256", "tg_message_id", "uploaded_at"]
-    lines = [f"{j['_id']}"]
-    for f in fields:
-        if j.get(f) not in (None, "", []):
-            lines.append(f"  {f}: {j[f]}")
+    status = str(j.get("status") or "?")
+    lines = [
+        f"{_job_title(j)} \u2014 {j['_id']}",
+        f"status: {status} {STATUS_EMOJI.get(status, '')}".rstrip(),
+    ]
+    quality = _quality_label(j)
+    if quality:
+        lines.append(f"Quality: {quality}")
+    if j.get("label"):
+        lines.append(f"Format: {j['label']}")
+    if str(j.get("kind") or "").startswith("video:") or j.get("size_bytes"):
+        bits = []
+        if j.get("size_bytes"):
+            bits.append(_fmt_bytes(j["size_bytes"]))
+        if _fmt_duration(j.get("duration")):
+            bits.append(_fmt_duration(j["duration"]))
+        if j.get("width") and j.get("height"):
+            bits.append(f"{j['width']}x{j['height']}")
+        if bits:
+            lines.append("Media: " + " \u00b7 ".join(bits))
+    if str(j.get("kind") or "") == "images":
+        lines.append(f"Images sent: {int(j.get('sent_images') or 0)}/{len(j.get('image_urls') or [])}")
+    if j.get("attempts"):
+        lines.append(f"Attempts: {j['attempts']}")
+    if j.get("error"):
+        lines.append(f"Error: {_short_error(j['error'])}")
+        raw = weibo.truncate_plain(str(j["error"]), 250)
+        if raw != _short_error(j["error"]):
+            lines.append(f"Details: {raw}")
+    if j.get("tg_message_id"):
+        lines.append(f"Telegram message: #{j['tg_message_id']}")
+    if j.get("uploaded_at"):
+        lines.append(f"Uploaded: {j['uploaded_at']}")
+    if j.get("post_url"):
+        lines.append(f"Source: {j['post_url']}")
+    if j.get("sha256"):
+        lines.append(f"SHA256: {str(j['sha256'])[:16]}\u2026")
     return "\n".join(lines)[:REPLY_LIMIT]

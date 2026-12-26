@@ -101,15 +101,19 @@ class TelegramClient:
         return await self._call("getUpdates", {"offset": offset, "timeout": timeout,
                                                "allowed_updates": ["message"]}, timeout=timeout + 15)
 
-    async def send_text(self, chat_id: str | int, text: str) -> dict[str, Any]:
-        # No parse_mode: text is sent exactly as Weibo provided it.
-        return await self._call("sendMessage", {"chat_id": chat_id, "text": text,
-                                                "disable_web_page_preview": True})
+    async def send_text(self, chat_id: str | int, text: str, parse_mode: str | None = None) -> dict[str, Any]:
+        # parse_mode is None (default) for exact plain text; "HTML" only for text we converted
+        # from Weibo's HTML `text` field, where links must stay embedded as in the post.
+        data: dict[str, Any] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+        if parse_mode:
+            data["parse_mode"] = parse_mode
+        return await self._call("sendMessage", data)
 
-    async def send_texts(self, chat_id: str | int, chunks: list[str]) -> list[int]:
+    async def send_texts(self, chat_id: str | int, chunks: list[str],
+                         parse_mode: str | None = None) -> list[int]:
         ids = []
         for chunk in chunks:
-            msg = await self.send_text(chat_id, chunk)
+            msg = await self.send_text(chat_id, chunk, parse_mode=parse_mode)
             ids.append(int(msg["message_id"]))
         return ids
 
@@ -127,12 +131,15 @@ class TelegramClient:
         return await self._call("sendPhoto", {"chat_id": chat_id, "caption": caption}, files={"photo": part}, timeout=600)
 
     async def send_video(self, chat_id: str | int, path: str, *, duration: int, width: int, height: int,
-                         caption: str | None = None, thumb_path: str | None = None) -> dict[str, Any]:
+                         caption: str | None = None, thumb_path: str | None = None,
+                         parse_mode: str | None = None) -> dict[str, Any]:
         files = {"video": await self._file_part(path)}
         if thumb_path:
             files["thumbnail"] = await self._file_part(thumb_path)
-        data = {"chat_id": chat_id, "caption": caption, "duration": duration, "width": width, "height": height,
-                "supports_streaming": True}
+        data: dict[str, Any] = {"chat_id": chat_id, "caption": caption, "duration": duration, "width": width,
+                                "height": height, "supports_streaming": True}
+        if parse_mode:
+            data["parse_mode"] = parse_mode
         return await self._call("sendVideo", data, files=files, timeout=1800)
 
     async def send_document(self, chat_id: str | int, path: str, caption: str | None = None) -> dict[str, Any]:

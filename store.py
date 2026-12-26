@@ -85,14 +85,29 @@ class Store:
 
     # ------------------------------------------------------------- posts & jobs
     def save_post(self, post: Any) -> bool:
-        """Persist a post's exact text and media list. Returns True if the post is new."""
+        """Persist a post's text and media list. Returns True if the post is new.
+
+        On a duplicate (e.g. /redo re-listing history), refresh the stored text/media from the
+        fresh parse so format fixes apply to already-known posts too; returns False.
+        """
         doc = {"uid": post.uid, "post_id": post.post_id, "bid": post.bid, "created_at_weibo": post.created_at,
-               "text_raw": post.text_raw, "image_urls": list(post.image_urls), "kind": post.kind,
+               "text_raw": post.text_raw, "text_parse_mode": getattr(post, "text_parse_mode", None),
+               "image_urls": list(post.image_urls), "kind": post.kind,
                "url": post.url, "seen_at": utcnow()}
         try:
             self.posts.insert_one(doc)
             return True
         except DuplicateKeyError:
+            # Already known: refresh stored fields that changed (format fixes then apply to
+            # already-seen posts on /redo). Best-effort — the post exists either way.
+            try:
+                existing = self.posts.find_one({"uid": post.uid, "post_id": post.post_id}) or {}
+                refresh = {k: v for k, v in doc.items()
+                           if k not in ("uid", "post_id", "_id") and existing.get(k) != v}
+                if refresh:
+                    self.posts.update_one({"uid": post.uid, "post_id": post.post_id}, {"$set": refresh})
+            except DuplicateKeyError:
+                pass
             return False
 
     def get_post(self, uid: str, post_id: str) -> dict[str, Any] | None:

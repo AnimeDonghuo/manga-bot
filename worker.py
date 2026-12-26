@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -99,7 +100,7 @@ class Uploader(Protocol):
     max_bytes: int | None  # None = no size limit enforced by this path
 
     async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
-                         caption: str, thumb: str | None) -> UploadResult: ...
+                         caption: str, thumb: str | None, parse_mode: str | None = None) -> UploadResult: ...
 
 
 class BotApiUploader:
@@ -111,9 +112,9 @@ class BotApiUploader:
         self.tg = tg
 
     async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
-                         caption: str, thumb: str | None) -> UploadResult:
+                         caption: str, thumb: str | None, parse_mode: str | None = None) -> UploadResult:
         msg = await self.tg.send_video(chat_id, path, duration=duration, width=width, height=height,
-                                       caption=caption, thumb_path=thumb)
+                                       caption=caption, thumb_path=thumb, parse_mode=parse_mode)
         video = msg.get("video") or {}
         return UploadResult(int(msg["message_id"]), video.get("file_id"))
 
@@ -128,12 +129,15 @@ class RoutingUploader:
         self.mtproto = mtproto
 
     async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
-                         caption: str, thumb: str | None) -> UploadResult:
+                         caption: str, thumb: str | None, parse_mode: str | None = None) -> UploadResult:
         kwargs = dict(duration=duration, width=width, height=height, caption=caption, thumb=thumb)
         if os.path.getsize(path) <= BOT_API_UPLOAD_LIMIT:
-            return await self.bot_api.send_video(chat_id, path, **kwargs)
+            return await self.bot_api.send_video(chat_id, path, parse_mode=parse_mode, **kwargs)
         if self.mtproto is None:
             raise LargeFileBackendUnavailable("file exceeds 50 MB and LARGE_FILE_BACKEND is not mtproto")
+        # MTProto path has no parse_mode plumbing: send the caption as plain readable text.
+        if parse_mode == "HTML":
+            kwargs["caption"] = weibo.html_to_plain_text(caption)
         return await self.mtproto.send_video(chat_id, path, **kwargs)
 
 
@@ -277,11 +281,15 @@ class Worker:
 
     async def _do_text(self, job: dict[str, Any]) -> None:
         post = self.d.store.get_post(job["uid"], job["post_id"])
-        chunks = weibo.split_text_exact(post["text_raw"])
+        parse_mode = post.get("text_parse_mode") or None
+        # HTML-derived posts (links embedded as in the original) need tag-safe splitting;
+        # plain text_raw posts are sent exactly as before.
+        chunks = (weibo.split_telegram_html(post["text_raw"]) if parse_mode == "HTML"
+                  else weibo.split_text_exact(post["text_raw"]))
         sent = int(job.get("sent_chunks", 0))
         ids = list(job.get("tg_message_ids", []))
         for i in range(sent, len(chunks)):
-            msg_ids = await self.d.tg.send_texts(self.d.channel_id, [chunks[i]])
+            msg_ids = await self.d.tg.send_texts(self.d.channel_id, [chunks[i]], parse_mode=parse_mode)
             ids.extend(msg_ids)
             self.d.store.update_job(job["_id"], self.worker_id, sent_chunks=i + 1, tg_message_ids=ids)
         self.d.store.update_job(job["_id"], self.worker_id, status=st.DONE, tg_message_ids=ids,
@@ -383,12 +391,12 @@ class Worker:
                     "enable the large-file backend, then /redo")
             self.d.store.update_job(jid, owner, status=st.UPLOADING)
             meta = self.d.store.get_job(jid) or {}
-            caption = f"{job.get('label', '')}\n{job.get('post_url', '')}".strip()
+            caption, parse_mode = self._video_caption(job, meta)
             res = await self.d.uploader.send_video(
                 self.d.channel_id, path, duration=int(round(meta.get("duration") or 0)),
                 width=int(meta.get("width") or job.get("width") or 0),
                 height=int(meta.get("height") or job.get("height") or 0),
-                caption=caption, thumb=thumb)
+                caption=caption, thumb=thumb, parse_mode=parse_mode)
             self.d.store.update_job(jid, owner, status=st.DONE, tg_chat_id=str(self.d.channel_id),
                                     tg_message_id=res.message_id, tg_file_id=res.file_id,
                                     uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)
@@ -405,6 +413,39 @@ class Worker:
             for p in (path, thumb):
                 if p:
                     _rm(p)
+
+    def _video_caption(self, job: dict[str, Any], meta: dict[str, Any]) -> tuple[str, str | None]:
+        """Caption like leech bots: ``[720p] <original post text>`` + source link last.
+
+        Links stay embedded (HTML) when the post text was converted from Weibo HTML;
+        plain text_raw posts stay plain/exact. Telegram captions are capped at 1024
+        UTF-16 units, so the post text is truncated tag-safely to fit.
+        """
+        post = self.d.store.get_post(job["uid"], job["post_id"]) or {}
+        display = str(post.get("text_raw") or "")
+        parse_mode = post.get("text_parse_mode") or None
+        height = job.get("height") or (meta or {}).get("height") or 0
+        if height:
+            quality = f"[{int(height)}p]"
+        else:
+            m = re.match(r"(\d+)p", job.get("label") or "")
+            quality = f"[{m.group(1)}p]" if m else "[video]"
+        link = str(job.get("post_url") or "")
+        limit = 1024  # Telegram caption limit (UTF-16 code units)
+        if parse_mode == "HTML" and display:
+            head = quality + " "
+            budget = limit - weibo.utf16_len(head) - weibo.utf16_len(link) - 1
+            body = weibo.truncate_telegram_html(display, max(0, budget))
+            caption = (head + body).rstrip()
+            if link:
+                caption += "\n" + link
+            return caption, "HTML"
+        budget = limit - weibo.utf16_len(quality) - weibo.utf16_len(link) - 2
+        body = weibo.truncate_plain(display, max(0, budget)) if display else ""
+        caption = f"{quality} {body}".strip()
+        if link:
+            caption = f"{caption}\n{link}" if caption else link
+        return caption, None
 
     async def _download_and_prepare(self, job: dict[str, Any], name: str) -> tuple[str, str, dict[str, Any]]:
         rendition = weibo.Rendition(
