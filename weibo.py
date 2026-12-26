@@ -122,6 +122,7 @@ class Post:
     text_raw: str          # exact Weibo text when the API provides it; otherwise Telegram-HTML
                            # converted from the API's HTML `text` field (see text_parse_mode)
     text_parse_mode: str | None = None  # "HTML" when text_raw is Telegram HTML with embedded links
+    screen_name: str = ""      # monitored account's display name (user.screen_name), for post attribution
     image_urls: list[str] = field(default_factory=list)
     has_video: bool = False
 
@@ -466,10 +467,12 @@ def parse_mblog(mblog: dict[str, Any], uid: str) -> Post:
         converted = html_to_telegram_html(html_text) if html_text else ""
         text_raw = converted or (raw_text or "")
         text_parse_mode = "HTML" if converted else None
+    user = mblog.get("user") if isinstance(mblog.get("user"), dict) else {}
     return Post(
         post_id=post_id,
         bid=str(mblog.get("bid") or mblog.get("mblogid") or post_id),
         uid=uid,
+        screen_name=str(user.get("screen_name") or ""),
         created_at=str(mblog.get("created_at") or ""),
         text_raw=text_raw,
         text_parse_mode=text_parse_mode,

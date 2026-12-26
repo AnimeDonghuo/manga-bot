@@ -407,3 +407,18 @@ def test_poll_same_second_new_post_detected_by_id(world, monkeypatch):
     assert run(w.poll_once())["new_posts"] == 0
     assert run(w.poll_once())["new_posts"] == 1
     assert world.store.get_job("7453780346:101:text") is not None
+
+
+def test_poll_captures_feed_screen_name(world, monkeypatch):
+    w = wk.Worker(world, "w1")
+    world.store.add_feed("7453780346", 1)
+    p1 = post("500", created_at="Sat Dec 26 10:00:00 +0800 2026")
+    p1.screen_name = "完美世界动画"
+
+    async def fake_list(uid, max_pages):
+        return [p1]
+
+    monkeypatch.setattr(w, "_http_list", fake_list)
+    run(w.poll_once())
+    assert world.store.get_feed(1)["screen_name"] == "完美世界动画"
+    assert world.store.get_post("7453780346", "500")["screen_name"] == "完美世界动画"

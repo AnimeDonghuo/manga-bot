@@ -13,7 +13,7 @@ _PROCESS_STARTED = time.monotonic()
 from typing import Any, Awaitable, Callable, Protocol
 
 import weibo
-from translator import LANGS
+from translator import LANGS, translate_text
 from proxy_pool import ProxyFormatError, check_proxy, normalize_proxy, redact_proxy
 from redact import redact
 
@@ -160,9 +160,20 @@ class CommandRouter:
         feeds = self.ctx.store.list_feeds()
         if not feeds:
             return "No feeds configured. Use /addrss <uid-or-url>."
+        try:
+            lang = self.ctx.store.get_setting("translate_to", "")
+        except Exception:  # noqa: BLE001
+            lang = ""
         lines = []
         for f in feeds:
-            line = f"#{f['feed_id']}  uid {f['uid']}  last post {f.get('last_post_id') or '-'}  checked {f.get('last_checked_at') or 'never'}"
+            name = str(f.get("screen_name") or "")
+            if name and lang:
+                try:
+                    name = await translate_text(name, lang)
+                except Exception:  # noqa: BLE001 - fall back to the original name
+                    pass
+            label = f"{name} ({f['uid']})" if name else f"uid {f['uid']}"
+            line = f"#{f['feed_id']}  {label}  last post {f.get('last_post_id') or '-'}  checked {f.get('last_checked_at') or 'never'}"
             if f.get("last_error"):
                 line += f"\n    error: {f['last_error']}"
             lines.append(line)

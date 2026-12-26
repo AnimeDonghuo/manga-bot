@@ -100,9 +100,11 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
   converted so links stay **embedded as hyperlinks** exactly as in the post (no raw `<a>`/`<span>`
   markup). Video captions follow leech-bot style — `[720p]` quality + the original post text
   (links embedded) + the source URL last, truncated to Telegram's 1024-char caption limit.
-- Every post carries its Weibo date in normal style (e.g. `📅 26 Dec 2026`): as a footer line on
-  text posts, as the caption of the first image, and as a line in the video caption above the
-  source URL — so you can see which date a post is from at a glance.
+- Every post carries its **source account name** (`📡 Perfect World Animation`, translated per
+  `/tra`) plus its Weibo date in normal style (e.g. `📅 26 Dec 2026`): as footer lines on text posts,
+  in the first image caption, and in video captions (source line, then date, then source URL).
+  `/rss` likewise shows each feed's account name (translated per `/tra`) next to its uid — so at a
+  glance you can see which account and which date every post belongs to.
 - Non-owner messages get no reply and no data; the attempt is logged by user ID only.
 
 ## Koyeb

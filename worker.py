@@ -241,10 +241,13 @@ class Worker:
             watermark = self._watermark_key(feed)
             listed_max: tuple[datetime, int, str] | None = None
             first_id: str | None = None
+            listed_name = ""
             for post in posts:
                 is_new = self.d.store.save_post(post)
                 if first_id is None:
                     first_id = post.post_id
+                if not listed_name and post.screen_name:
+                    listed_name = post.screen_name
                 key = self._post_sort_key(post)
                 if key is not None and (listed_max is None or key > listed_max):
                     listed_max = key
@@ -256,6 +259,8 @@ class Worker:
                         log.info("poll %s: unseen post %s (%s) is older than the latest seen - "
                                  "skipping upload (pinned old post?)", uid, post.post_id, post.created_at)
             update: dict[str, Any] = {"last_checked_at": st.utcnow(), "last_error": None}
+            if listed_name and listed_name != feed.get("screen_name"):
+                update["screen_name"] = listed_name
             if listed_max is not None and (watermark is None or listed_max > watermark):
                 update["latest_post_at"] = listed_max[0].isoformat()
                 update["last_post_id"] = listed_max[2]
@@ -312,8 +317,11 @@ class Worker:
             force = True
         posts = await self._http_list(uid, max_pages=max_pages)
         added = 0
+        feed_name = ""
         for post in posts:
             self.d.store.save_post(post)
+            if not feed_name and post.screen_name:
+                feed_name = post.screen_name
             before = self.d.store.jobs_for_post(uid, post.post_id)
             if scope == "videos":
                 if post.has_video:
@@ -322,6 +330,8 @@ class Worker:
                 self.enqueue_post(post)
             after = self.d.store.jobs_for_post(uid, post.post_id)
             added += max(0, len(after) - len(before))
+        if feed_name:
+            self.d.store.update_feed(uid, screen_name=feed_name)
         counts = self.d.store.requeue_for_redo(uid, force=force, videos_only=(scope == "videos"))
         return {"posts_scanned": len(posts), "jobs_added": added, "scope": scope, **counts}
 
@@ -395,17 +405,40 @@ class Worker:
             log.warning("translation to %s failed, sending original text: %s", target, redact(exc))
             return text
 
-    @staticmethod
-    def _date_footer(post: dict[str, Any]) -> str:
+    async def _source_name(self, post: dict[str, Any]) -> str:
+        """Monitored account's display name (translated per /tra), or "" if unknown.
+
+        Falls back to the feed's stored name for posts saved before names were captured.
+        """
+        name = str(post.get("screen_name") or "")
+        if not name and post.get("uid"):
+            try:
+                feed = self.d.store.feed_by_uid(str(post["uid"])) or {}
+                name = str(feed.get("screen_name") or "")
+            except Exception:  # noqa: BLE001 - attribution is best-effort
+                name = ""
+        if not name:
+            return ""
+        return await self._maybe_translate(name, html=False)
+
+    async def _source_footer(self, post: dict[str, Any]) -> str:
+        """Text-post footer: source line + date line (each only when known)."""
+        lines: list[str] = []
+        name = await self._source_name(post)
+        if name:
+            lines.append(f"📡 {name}")
         label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
-        return f"\n\n📅 {label}" if label else ""
+        if label:
+            lines.append(f"📅 {label}")
+        return ("\n\n" + "\n".join(lines)) if lines else ""
 
     async def _do_text(self, job: dict[str, Any]) -> None:
         post = self.d.store.get_post(job["uid"], job["post_id"])
         parse_mode = post.get("text_parse_mode") or None
         raw_text = await self._maybe_translate(post["text_raw"], html=(parse_mode == "HTML"))
-        # Date footer in normal style (e.g. "📅 26 Dec 2026") so the post's date is obvious.
-        full_text = raw_text + self._date_footer(post)
+        # Attribution + date footer ("📡 <source>" / "📅 26 Dec 2026") so it's obvious
+        # which account and which date every post belongs to.
+        full_text = raw_text + await self._source_footer(post)
         # HTML-derived posts (links embedded as in the original) need tag-safe splitting;
         # plain text_raw posts are kept as-is apart from the date footer.
         chunks = (weibo.split_telegram_html(full_text) if parse_mode == "HTML"
@@ -456,15 +489,17 @@ class Worker:
         sent = int(job.get("sent_images", 0))
         ids = list(job.get("tg_message_ids", []))
         post = self.d.store.get_post(job["uid"], job["post_id"]) or {}
+        src_name = await self._source_name(post)
         date_label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
+        caption_lines = ([f"📡 {src_name}"] if src_name else []) + ([f"📅 {date_label}"] if date_label else [])
         for i in range(sent, len(urls)):
             path = await self._download_image(urls[i], job)
             fitted = path
             try:
                 fitted = await self._fit_photo(path)
                 size = os.path.getsize(fitted)
-                # Date in the image description (first image only, like the post text date).
-                caption = f"📅 {date_label}" if (i == 0 and date_label) else None
+                # Source + date in the image description (first image only).
+                caption = "\n".join(caption_lines) if (i == 0 and caption_lines) else None
                 if size <= IMAGE_PHOTO_LIMIT:
                     msg = await self.d.tg.send_photo(self.d.channel_id, fitted, caption=caption)
                 else:
@@ -597,8 +632,11 @@ class Worker:
             m = re.match(r"(\d+)p", job.get("label") or "")
             quality = f"[{m.group(1)}p]" if m else "[video]"
         link = str(job.get("post_url") or "")
+        src_name = await self._source_name(post)
         date_label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
-        suffix = (f"\n📅 {date_label}" if date_label else "") + (f"\n{link}" if link else "")
+        suffix = ((f"\n📡 {src_name}" if src_name else "")
+                  + (f"\n📅 {date_label}" if date_label else "")
+                  + (f"\n{link}" if link else ""))
         limit = 1024  # Telegram caption limit (UTF-16 code units)
         if parse_mode == "HTML" and display:
             head = quality + " "

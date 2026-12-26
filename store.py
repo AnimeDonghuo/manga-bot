@@ -65,7 +65,7 @@ class Store:
             return existing, False
         doc = {"uid": uid, "feed_id": self._next_feed_id(), "added_by": added_by,
                "created_at": utcnow(), "enabled": True, "last_post_id": None, "last_checked_at": None,
-               "latest_post_at": None}
+               "latest_post_at": None, "screen_name": ""}
         try:
             self.feeds.insert_one(doc)
         except DuplicateKeyError:
@@ -81,6 +81,9 @@ class Store:
     def get_feed(self, feed_id: int) -> dict[str, Any] | None:
         return self.feeds.find_one({"feed_id": feed_id})
 
+    def feed_by_uid(self, uid: str) -> dict[str, Any] | None:
+        return self.feeds.find_one({"uid": str(uid)})
+
     def update_feed(self, uid: str, **fields: Any) -> None:
         self.feeds.update_one({"uid": uid}, {"$set": fields})
 
@@ -92,6 +95,7 @@ class Store:
         fresh parse so format fixes apply to already-known posts too; returns False.
         """
         doc = {"uid": post.uid, "post_id": post.post_id, "bid": post.bid, "created_at_weibo": post.created_at,
+               "screen_name": getattr(post, "screen_name", "") or "",
                "text_raw": post.text_raw, "text_parse_mode": getattr(post, "text_parse_mode", None),
                "image_urls": list(post.image_urls), "kind": post.kind,
                "url": post.url, "seen_at": utcnow()}

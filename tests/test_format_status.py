@@ -609,3 +609,83 @@ def test_video_caption_body_translated(world, ffmpeg_bin, ffprobe_bin, monkeypat
     sent = _run_video(world, monkeypatch, tmp_path, post)
     # Body translated; quality tag, date and source link untouched.
     assert sent["caption"] == "[720p] TRANSLATED BODY\n📅 26 Dec 2026\nhttps://weibo.com/7453780346/b64"
+
+
+# ------------------------------------------------------------- source attribution
+
+def test_parse_mblog_extracts_screen_name():
+    post = weibo.parse_mblog({"id": 5, "text": "x", "user": {"screen_name": "完美世界动画"}}, "7453780346")
+    assert post.screen_name == "完美世界动画"
+    assert weibo.parse_mblog({"id": 6, "text": "x"}, "7453780346").screen_name == ""
+
+
+def _named_post(pid, text="完美世界动画正片", **kw):
+    post = weibo.Post(post_id=pid, bid="b" + pid, uid="7453780346", created_at=CREATED,
+                      text_raw=text, screen_name="完美世界动画", **kw)
+    return post
+
+
+def test_text_job_includes_source_and_date(world):
+    w = wk.Worker(world, "w")
+    world.store.save_post(_named_post("71"))
+    world.store.enqueue("7453780346", "71", "text", {})
+    run(w.run_once())
+    assert world.tg.texts == ["完美世界动画正片\n\n📡 完美世界动画\n📅 26 Dec 2026"]
+
+
+def test_text_job_source_translated_with_tra(world, monkeypatch):
+    import translator as translator_mod
+
+    world.store.set_setting("translate_to", "en")
+
+    async def fake_translate(text, target, **kw):
+        return {"完美世界动画正片": "PW main episode", "完美世界动画": "Perfect World Animation"}.get(text, text)
+
+    monkeypatch.setattr(translator_mod, "translate_text", fake_translate)
+    w = wk.Worker(world, "w")
+    world.store.save_post(_named_post("72"))
+    world.store.enqueue("7453780346", "72", "text", {})
+    run(w.run_once())
+    assert world.tg.texts == ["PW main episode\n\n📡 Perfect World Animation\n📅 26 Dec 2026"]
+
+
+def test_images_caption_includes_source_and_date(world, monkeypatch, tmp_path):
+    w = wk.Worker(world, "w")
+    post = _named_post("73", text="pics", image_urls=["https://wx1.sinaimg.cn/a.jpg"])
+    world.store.save_post(post)
+    world.store.enqueue("7453780346", "73", "images",
+                        {"image_urls": post.image_urls, "sent_images": 0})
+
+    async def fake_download(self, url, job):
+        path = tmp_path / "img.jpg"
+        path.write_bytes(b"\xff\xd8\xff")
+        return str(path)
+
+    monkeypatch.setattr(wk.Worker, "_download_image", fake_download)
+    run(w.run_once())
+    assert world.tg.photo_captions[0] == "📡 完美世界动画\n📅 26 Dec 2026"
+
+
+@needs_ffmpeg
+def test_video_caption_includes_source_line(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    post = _named_post("74", text="原文本 exactly", has_video=True)
+    sent = _run_video(world, monkeypatch, tmp_path, post)
+    assert sent["caption"] == ("[720p] 原文本 exactly\n📡 完美世界动画\n"
+                                "📅 26 Dec 2026\nhttps://weibo.com/7453780346/b74")
+
+
+@pytest.mark.asyncio
+async def test_rss_shows_translated_source_name(bot_env, monkeypatch):
+    router, store = bot_env
+    store.add_feed("7453780346", 1)
+    store.update_feed("7453780346", screen_name="完美世界动画")
+    store.set_setting("translate_to", "en")
+
+    async def fake_translate(text, target, **kw):
+        assert target == "en"
+        return "Perfect World Animation"
+
+    monkeypatch.setattr("bot.translate_text", fake_translate)
+    out = await router.handle_message(msg("/rss"))
+    assert "#1" in out and "Perfect World Animation (7453780346)" in out
