@@ -73,7 +73,7 @@ class App:
         bot_api = BotApiUploader(self.tg)
         if self.s.large_file_backend == "mtproto":
             self._mtproto = MtprotoUploader(self.s.api_id, self.s.api_hash, self.s.bot_token,
-                                            workdir=self.s.download_dir)
+                                            workdir=self.s.download_dir, store=self.store)
             self._uploader = RoutingUploader(bot_api, self._mtproto)
             log.info("mtproto: enabled (LARGE_FILE_BACKEND=mtproto, bot-token session); "
                      "files over 50 MB will go via MTProto")

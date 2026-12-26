@@ -36,6 +36,17 @@ class FakeMsg:
         file_id = "BQACAgF"
 
 
+class FakeStore:
+    def __init__(self):
+        self.data = {}
+
+    def get_setting(self, key, default=""):
+        return self.data.get(key, default)
+
+    def set_setting(self, key, value):
+        self.data[key] = value
+
+
 class FakeClient:
     def __init__(self):
         self.started = 0
@@ -43,8 +54,9 @@ class FakeClient:
         self.calls = []
         self.fail = False
         self.fail_get_chat = False
+        self.peer_invalid_once = False
         self.get_chat_calls = []
-        self.chat_obj = types.SimpleNamespace(id=-1001234567890)
+        self.chat_obj = types.SimpleNamespace(id=-1001234567890, access_hash=555)
 
     async def start(self):
         self.started += 1
@@ -61,6 +73,9 @@ class FakeClient:
     async def send_video(self, chat_id, **kw):
         if self.fail:
             raise RuntimeError("boom 123456789:AAFakeTokenForTestingOnly_abcdefghijk")
+        if self.peer_invalid_once:
+            self.peer_invalid_once = False
+            raise RuntimeError("Telegram says: [400 PEER_ID_INVALID]")
         self.calls.append((chat_id, kw))
         return FakeMsg()
 
@@ -168,3 +183,48 @@ def test_peer_fallback_to_raw_id_when_get_chat_fails(tmp_path):
                                     height=1, caption="", thumb=None))
     assert res.message_id == 4242
     assert fake.calls[0][0] == "-1001234567890"  # last-resort: raw numeric id
+
+
+def test_peer_persisted_in_store_and_reused_after_restart(tmp_path):
+    import json
+
+    store = FakeStore()
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 10)
+    kw = dict(duration=1, width=1, height=1, caption="", thumb=None)
+
+    # First process: resolves via get_chat and remembers the peer in the store.
+    fake1 = FakeClient()
+    up1 = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake1, store=store)
+    asyncio.run(up1.send_video("-1001234567890", str(video), **kw))
+    saved = json.loads(store.get_setting("mtproto_peer:-1001234567890"))
+    assert saved == {"channel_id": 1234567890, "access_hash": 555}
+
+    # "Redeploy": a brand-new uploader/client reuses the saved peer without get_chat.
+    fake2 = FakeClient()
+    fake2.fail_get_chat = True  # would fail if it tried to resolve live
+    up2 = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake2, store=store)
+    res = asyncio.run(up2.send_video("-1001234567890", str(video), **kw))
+    assert res.message_id == 4242
+    assert fake2.get_chat_calls == []
+    peer = fake2.calls[0][0]
+    assert peer.channel_id == 1234567890 and peer.access_hash == 555
+
+
+def test_stale_saved_peer_is_forgotten_and_refreshed_on_peer_invalid(tmp_path):
+    import json
+
+    store = FakeStore()
+    store.set_setting("mtproto_peer:-1001234567890",
+                      json.dumps({"channel_id": 1234567890, "access_hash": 999}))  # stale hash
+    fake = FakeClient()
+    fake.peer_invalid_once = True  # first send with the stale peer -> PEER_ID_INVALID
+    up = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake, store=store)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 10)
+    res = asyncio.run(up.send_video("-1001234567890", str(video), duration=1, width=1,
+                                    height=1, caption="", thumb=None))
+    assert res.message_id == 4242
+    # Retried with the freshly resolved peer; the store now holds the new hash.
+    assert fake.calls[0][0] is fake.chat_obj
+    assert json.loads(store.get_setting("mtproto_peer:-1001234567890"))["access_hash"] == 555

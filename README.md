@@ -119,7 +119,7 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
 ## Large files (over 50 MB)
 
 - `LARGE_FILE_BACKEND=none` (default): files over 50 MB are recorded as `blocked` with the reason, keep their durable GridFS copy, and are never silently skipped.
-- `LARGE_FILE_BACKEND=mtproto`: files over 50 MB go through `mtproto_uploader.py` (cbgram 3.1.9, bot token + `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`, in-memory session, no proxy). The uploader resolves and caches the channel peer before the first send (a fresh MTProto session otherwise fails with `PEER_ID_INVALID` on numeric channel ids); the bot must be an admin in the channel. Files at or under 50 MB still use the Bot API.
+- `LARGE_FILE_BACKEND=mtproto`: files over 50 MB go through `mtproto_uploader.py` (cbgram 3.1.9, bot token + `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`, in-memory session, no proxy). The uploader resolves the channel peer before the first send (a fresh MTProto session otherwise fails with `PEER_ID_INVALID` on numeric channel ids) and **persists it in MongoDB**, so redeploys remember the channel; if Telegram ever invalidates it, the saved peer is forgotten, re-resolved and the send retried once. The bot must be an admin in the channel for the lookups to succeed. Files at or under 50 MB still use the Bot API.
   Setup on Koyeb: (1) go to https://my.telegram.org/apps and create an app (any name/platform) to get
   an `api_id` and `api_hash`; (2) set **three** env vars — `LARGE_FILE_BACKEND=mtproto`,
   `TELEGRAM_API_ID=<id>`, `TELEGRAM_API_HASH=<hash>`; (3) redeploy. The bot-token session itself needs
