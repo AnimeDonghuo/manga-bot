@@ -150,9 +150,12 @@ class RoutingUploader:
 
     max_bytes = None
 
-    def __init__(self, bot_api: "BotApiUploader", mtproto: Any):
+    def __init__(self, bot_api: "BotApiUploader", mtproto: Any, large_file_chat_id: str | None = None):
         self.bot_api = bot_api
         self.mtproto = mtproto
+        # Destination for >50 MB MTProto uploads (owner DM by default in main.py);
+        # None keeps the historical behaviour of posting them to the channel.
+        self.large_file_chat_id = large_file_chat_id
 
     async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
                          caption: str, thumb: str | None, parse_mode: str | None = None) -> UploadResult:
@@ -164,7 +167,7 @@ class RoutingUploader:
         # MTProto path has no parse_mode plumbing: send the caption as plain readable text.
         if parse_mode == "HTML":
             kwargs["caption"] = weibo.html_to_plain_text(caption)
-        return await self.mtproto.send_video(chat_id, path, **kwargs)
+        return await self.mtproto.send_video(self.large_file_chat_id or chat_id, path, **kwargs)
 
 
 @dataclass

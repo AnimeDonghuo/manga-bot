@@ -74,7 +74,9 @@ class App:
         if self.s.large_file_backend == "mtproto":
             self._mtproto = MtprotoUploader(self.s.api_id, self.s.api_hash, self.s.bot_token,
                                             workdir=self.s.download_dir, store=self.store)
-            self._uploader = RoutingUploader(bot_api, self._mtproto)
+            # Large (>50 MB) videos go to the owner's DM, not the channel.
+            self._uploader = RoutingUploader(bot_api, self._mtproto,
+                                             large_file_chat_id=str(self.s.owner_user_id))
             log.info("mtproto: enabled (LARGE_FILE_BACKEND=mtproto, bot-token session); "
                      "files over 50 MB will go via MTProto")
             self.tasks.append(asyncio.create_task(self._probe_mtproto(), name="mtproto-probe"))

@@ -200,7 +200,7 @@ def test_peer_persisted_in_store_and_reused_after_restart(tmp_path):
     up1 = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake1, store=store)
     asyncio.run(up1.send_video("-1001234567890", str(video), **kw))
     saved = json.loads(store.get_setting("mtproto_peer:-1001234567890"))
-    assert saved == {"channel_id": 1234567890, "access_hash": 555}
+    assert saved == {"kind": "channel", "id": 1234567890, "access_hash": 555}
 
     # "Redeploy": a brand-new uploader/client reuses the saved peer without get_chat.
     fake2 = FakeClient()
@@ -210,7 +210,8 @@ def test_peer_persisted_in_store_and_reused_after_restart(tmp_path):
     assert res.message_id == 4242
     assert fake2.get_chat_calls == []
     peer = fake2.calls[0][0]
-    assert peer.channel_id == 1234567890 and peer.access_hash == 555
+    # Sends always use a primitive id (this fork crashes hashing peer objects).
+    assert peer == -1001234567890 and isinstance(peer, int)
 
 
 def test_stale_saved_peer_is_forgotten_and_refreshed_on_peer_invalid(tmp_path):
@@ -230,3 +231,44 @@ def test_stale_saved_peer_is_forgotten_and_refreshed_on_peer_invalid(tmp_path):
     # Retried with the freshly resolved peer (by numeric id); store holds the new hash.
     assert fake.calls[0][0] == -1001234567890
     assert json.loads(store.get_setting("mtproto_peer:-1001234567890"))["access_hash"] == 555
+
+
+def test_sendable_always_returns_primitive():
+    import types as _t
+
+    s = MtprotoUploader._sendable
+    assert s(_t.SimpleNamespace(channel_id=1234567890, access_hash=1)) == -1001234567890
+    assert s(_t.SimpleNamespace(user_id=4242, access_hash=1)) == 4242
+    assert s(_t.SimpleNamespace(id=-1001234567890)) == -1001234567890
+    assert s(_t.SimpleNamespace(id=4242)) == 4242
+    assert s(4242) == 4242 and s("-1001234567890") == "-1001234567890"
+
+
+def test_routing_large_files_go_to_owner_dm(tmp_path):
+    chats = {}
+
+    class Bot:
+        max_bytes = wk.BOT_API_UPLOAD_LIMIT
+
+        async def send_video(self, chat, path, **kw):
+            chats["bot"] = chat
+            return wk.UploadResult(1, "b")
+
+    class MT:
+        async def send_video(self, chat, path, **kw):
+            chats["mt"] = chat
+            return wk.UploadResult(2, "m")
+
+    kw = dict(duration=1, width=1, height=1, caption="", thumb=None)
+    up = wk.RoutingUploader(Bot(), MT(), large_file_chat_id="1685470205")
+
+    small = tmp_path / "s.mp4"
+    small.write_bytes(b"0" * 100)
+    big = tmp_path / "b.mp4"
+    with open(big, "wb") as fh:
+        fh.truncate(wk.BOT_API_UPLOAD_LIMIT + 1)
+
+    assert asyncio.run(up.send_video("-100777", str(small), **kw)).message_id == 1
+    assert chats["bot"] == "-100777"  # <=50MB still goes to the channel
+    assert asyncio.run(up.send_video("-100777", str(big), **kw)).message_id == 2
+    assert chats["mt"] == "1685470205"  # >50MB goes to the owner DM, not the channel

@@ -82,18 +82,27 @@ class MtprotoUploader:
         return -(cid + 1000000000000) if cid < -1000000000000 else None
 
     @classmethod
-    def _peer_parts(cls, peer: Any) -> tuple[int, int] | None:
-        """(positive channel_id, access_hash) from a raw peer or a pyrogram Chat."""
-        channel_id = getattr(peer, "channel_id", None)
-        if channel_id is None:
-            channel_id = cls._positive_channel_id(getattr(peer, "id", None))
+    def _peer_parts(cls, peer: Any) -> dict[str, Any] | None:
+        """{"kind": "channel"|"user", "id": int, "access_hash": int} from a raw peer
+        or a pyrogram Chat/User (pyrogram Chat/User objects carry no access_hash,
+        so those return None here and the raw-lookup harvest provides it)."""
         access_hash = getattr(peer, "access_hash", None)
-        if channel_id is None or not access_hash:
+        if not access_hash:
             return None
         try:
-            return int(channel_id), int(access_hash)
+            access_hash = int(access_hash)
+            channel_id = getattr(peer, "channel_id", None) or cls._positive_channel_id(getattr(peer, "id", None))
+            if channel_id:
+                return {"kind": "channel", "id": int(channel_id), "access_hash": access_hash}
+            user_id = getattr(peer, "user_id", None)
+            if user_id is None:
+                pid = getattr(peer, "id", None)
+                user_id = pid if isinstance(pid, int) and pid > 0 else None
+            if user_id:
+                return {"kind": "user", "id": int(user_id), "access_hash": access_hash}
         except (TypeError, ValueError):
             return None
+        return None
 
     def _setting_key(self, chat_id: str) -> str:
         return f"mtproto_peer:{chat_id}"
@@ -107,25 +116,36 @@ class MtprotoUploader:
                 return None
             data = json.loads(raw)
             from pyrogram import raw as raw_types
-            return raw_types.types.InputPeerChannel(channel_id=int(data["channel_id"]),
-                                                    access_hash=int(data["access_hash"]))
+            access_hash = int(data["access_hash"])
+            if data.get("kind") == "user":
+                return raw_types.types.InputPeerUser(user_id=int(data["id"]), access_hash=access_hash)
+            channel_id = int(data.get("id") or data["channel_id"])  # legacy shape w/o kind/id
+            return raw_types.types.InputPeerChannel(channel_id=channel_id, access_hash=access_hash)
         except Exception as exc:  # noqa: BLE001 - a bad saved value just triggers re-resolution
             log.debug("mtproto: saved peer for %s unusable: %s", chat_id, type(exc).__name__)
             return None
 
     @staticmethod
     def _sendable(peer: Any) -> Any:
-        """Form of the peer that is safe to pass to pyrogram send methods.
+        """Primitive peer id safe to pass to pyrogram send methods.
 
-        A pyrogram ``Chat`` object is unhashable and crashes send internals
-        (``unhashable type: 'Chat'``); after ``get_chat`` the numeric id resolves
-        from pyrogram's peer cache. Raw ``InputPeerChannel`` objects (which carry
-        ``channel_id``) are passed through unchanged.
+        This cbgram fork crashes with ``unhashable type`` when send internals
+        receive ``Chat``/``User``/raw ``InputPeer*`` objects, so sends always use
+        plain ints (channel ``-100...`` form or positive user id); the peer cache
+        primed by the resolution lookups makes those resolve server-side objects.
         """
-        if hasattr(peer, "channel_id"):
+        if isinstance(peer, (int, str)):
             return peer
+        channel_id = getattr(peer, "channel_id", None)
+        if isinstance(channel_id, int):
+            return -(channel_id + 1000000000000)
+        user_id = getattr(peer, "user_id", None)
+        if isinstance(user_id, int):
+            return user_id
         pid = getattr(peer, "id", None)
-        return pid if isinstance(pid, int) else peer
+        if isinstance(pid, int):
+            return pid
+        return peer
 
     def _save_peer(self, chat_id: str, peer: Any) -> None:
         self._peers[str(chat_id)] = self._sendable(peer)
@@ -135,8 +155,7 @@ class MtprotoUploader:
         if parts is None:
             return
         try:
-            self._store.set_setting(self._setting_key(chat_id),
-                                    json.dumps({"channel_id": parts[0], "access_hash": parts[1]}))
+            self._store.set_setting(self._setting_key(chat_id), json.dumps(parts))
         except Exception as exc:  # noqa: BLE001 - persistence is best-effort
             log.debug("mtproto: could not persist peer for %s: %s", chat_id, type(exc).__name__)
 
@@ -155,9 +174,10 @@ class MtprotoUploader:
             return self._peers[key]
         peer = self._load_persisted_peer(chat_id)
         if peer is not None:
-            self._peers[key] = peer
+            sendable = self._sendable(peer)
+            self._peers[key] = sendable
             log.debug("mtproto: using remembered peer for %s", chat_id)
-            return peer
+            return sendable
         try:
             peer = await self._client.get_chat(chat_id)
         except Exception as exc:  # noqa: BLE001
@@ -176,24 +196,35 @@ class MtprotoUploader:
             peer = await self._peer_via_dialogs(chat_id)
         if peer is not None:
             self._save_peer(chat_id, peer)
-            return peer
+            return self._sendable(peer)
         return chat_id
 
     async def _peer_via_raw(self, chat_id: str) -> Any | None:
         channel_id = self._positive_channel_id(chat_id)
-        if channel_id is None:
-            return None
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            cid = None
         try:
             from pyrogram import raw
-            result = await self._client.invoke(
-                raw.functions.channels.GetChannels(
-                    id=[raw.types.InputChannel(channel_id=channel_id, access_hash=0)]))
-            for chat in getattr(result, "chats", []) or []:
-                access_hash = getattr(chat, "access_hash", None)
-                if access_hash:
-                    return raw.types.InputPeerChannel(channel_id=channel_id, access_hash=access_hash)
+            if channel_id is not None:
+                result = await self._client.invoke(
+                    raw.functions.channels.GetChannels(
+                        id=[raw.types.InputChannel(channel_id=channel_id, access_hash=0)]))
+                for chat in getattr(result, "chats", []) or []:
+                    access_hash = getattr(chat, "access_hash", None)
+                    if access_hash:
+                        return raw.types.InputPeerChannel(channel_id=channel_id, access_hash=access_hash)
+            elif cid is not None and cid > 0:  # user peer (e.g. owner DM)
+                result = await self._client.invoke(
+                    raw.functions.users.GetUsers(
+                        id=[raw.types.InputUser(user_id=cid, access_hash=0)]))
+                for user in getattr(result, "users", []) or []:
+                    access_hash = getattr(user, "access_hash", None)
+                    if access_hash:
+                        return raw.types.InputPeerUser(user_id=cid, access_hash=access_hash)
         except Exception as exc:  # noqa: BLE001
-            log.debug("mtproto: raw channel lookup for %s failed: %s", chat_id, type(exc).__name__)
+            log.debug("mtproto: raw peer lookup for %s failed: %s", chat_id, type(exc).__name__)
         return None
 
     async def _peer_via_dialogs(self, chat_id: str) -> Any | None:

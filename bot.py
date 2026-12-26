@@ -281,7 +281,7 @@ class CommandRouter:
 
     async def cmd_about(self, _m: dict[str, Any], _a: list[str]) -> str:
         if self.ctx.large_file_backend == "mtproto":
-            large = "MTProto ON (bot session; files over 50 MB via MTProto)"
+            large = "MTProto ON (bot session; files over 50 MB go to your DM, not the channel)"
         elif getattr(self.ctx, "mtproto_ready", False):
             large = ("MTProto OFF - but TELEGRAM_API_ID/HASH are set! Just add "
                      "LARGE_FILE_BACKEND=mtproto on the server, redeploy, then /redo")
