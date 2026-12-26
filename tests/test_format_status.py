@@ -440,3 +440,28 @@ def test_edit_and_answer_callback_api_fields():
     assert seen["editMessageText"]["chat_id"] == 999
     assert "reply_markup" in seen["editMessageText"]
     assert seen["answerCallbackQuery"] == {"callback_query_id": "q1", "text": "Updated ✅"}
+
+
+# --------------------------------------------------------------- MTProto diagnostics
+
+def test_short_error_mtproto_hints():
+    from bot import _short_error
+    assert "LARGE_FILE_BACKEND=mtproto" in _short_error(
+        "file exceeds 50 MB and LARGE_FILE_BACKEND is not mtproto")
+    assert "MTProto upload failed" in _short_error("MTProto upload failed: AUTH_KEY_DUPLICATED")
+    assert "too large" in _short_error("file is 999 bytes; Bot API limit is 52428800 bytes")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend,needle", [
+    ("none", "MTProto OFF"),
+    ("mtproto", "MTProto ON"),
+])
+async def test_about_shows_mtproto_state(bot_env, backend, needle):
+    _router, store = bot_env
+    router = CommandRouter(Context(store=store, tg=None, supervisor=None, owner_user_id=OWNER,
+                                   large_file_backend=backend))
+    out = await router.handle_message(msg("/about"))
+    assert needle in out
+    if backend == "none":
+        assert "TELEGRAM_API_ID/HASH" in out

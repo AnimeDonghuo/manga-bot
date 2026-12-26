@@ -119,3 +119,14 @@ def test_bot_only_mode_blocks_large_file_without_upload(tmp_path):
     up = wk.RoutingUploader(Bot(), None)
     with pytest.raises(wk.LargeFileBackendUnavailable):
         asyncio.run(up.send_video("-1", str(big), duration=1, width=1, height=1, caption="", thumb=None))
+
+
+def test_probe_returns_username_or_none(tmp_path):
+    import types
+
+    fake = FakeClient()
+    up = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake)
+    assert asyncio.run(up.probe()) is None  # FakeClient has no .me
+    fake.me = types.SimpleNamespace(username="weibo_dl_bot")
+    assert asyncio.run(up.probe()) == "weibo_dl_bot"
+    assert fake.started == 1  # session started once, reused

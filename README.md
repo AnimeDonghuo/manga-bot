@@ -105,6 +105,14 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
 
 - `LARGE_FILE_BACKEND=none` (default): files over 50 MB are recorded as `blocked` with the reason, keep their durable GridFS copy, and are never silently skipped.
 - `LARGE_FILE_BACKEND=mtproto`: files over 50 MB go through `mtproto_uploader.py` (cbgram 3.1.9, bot token + `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`, in-memory session, no proxy). Files at or under 50 MB still use the Bot API.
+  Setup on Koyeb: (1) go to https://my.telegram.org/apps and create an app (any name/platform) to get
+  an `api_id` and `api_hash`; (2) set **three** env vars — `LARGE_FILE_BACKEND=mtproto`,
+  `TELEGRAM_API_ID=<id>`, `TELEGRAM_API_HASH=<hash>`; (3) redeploy. The bot-token session itself needs
+  no extra login steps — the code logs in with your bot token over MTProto. At startup the logs will
+  say `mtproto: session OK` (or the exact failure); `/about` also shows `MTProto ON/OFF`. Then run
+  `/redo <feed-id>` (missing) so the blocked >50 MB jobs retry from their saved GridFS copies.
+  Setting only one of the three vars leaves MTProto off (blocked jobs say so), and `mtproto` without
+  `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` fails startup with a clear config error.
 - After enabling the backend, run `/redo <feed-id>` to resume blocked files from GridFS (no re-download).
 - The MTProto path has offline tests only (fake client). A live upload test and a speed benchmark have **not** been run.
 

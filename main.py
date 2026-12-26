@@ -75,15 +75,38 @@ class App:
             self._mtproto = MtprotoUploader(self.s.api_id, self.s.api_hash, self.s.bot_token,
                                             workdir=self.s.download_dir)
             self._uploader = RoutingUploader(bot_api, self._mtproto)
+            log.info("mtproto: enabled (LARGE_FILE_BACKEND=mtproto, bot-token session); "
+                     "files over 50 MB will go via MTProto")
+            self.tasks.append(asyncio.create_task(self._probe_mtproto(), name="mtproto-probe"))
         else:
             self._mtproto = None
             self._uploader = bot_api  # files over 50 MB are then recorded as blocked
+            log.info("mtproto: disabled (LARGE_FILE_BACKEND=%s) - files over 50 MB will be "
+                     "blocked. To enable: set LARGE_FILE_BACKEND=mtproto and "
+                     "TELEGRAM_API_ID + TELEGRAM_API_HASH (create an app at "
+                     "my.telegram.org/apps), then redeploy.",
+                     self.s.large_file_backend)
         self.router = CommandRouter(Context(store=self.store, tg=self.tg, supervisor=self, owner_user_id=self.s.owner_user_id,
                                             large_file_backend=self.s.large_file_backend,
                                             weibo_cookie=getattr(self.s, "weibo_cookie", "") or ""))
         self._start_worker_generation()
         self.tasks.append(asyncio.create_task(self._telegram_loop(), name="telegram"))
         self.tasks.append(asyncio.create_task(self._poll_loop(), name="poller"))
+
+    async def _probe_mtproto(self) -> None:
+        """Verify the MTProto bot session at startup so config problems show in the logs
+        immediately instead of as failed uploads later. Non-fatal either way."""
+        try:
+            username = await asyncio.wait_for(self._mtproto.probe(), timeout=90)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.error("mtproto: session FAILED to start: %s - uploads over 50 MB will fail "
+                      "until TELEGRAM_API_ID/TELEGRAM_API_HASH are valid",
+                      redact(exc, self.s.secrets))
+            return
+        log.info("mtproto: session OK - bot logged in via MTProto%s",
+                 f" as @{username}" if username else "")
 
     def _new_worker(self) -> Worker:
         wid = f"w-{uuid.uuid4().hex[:12]}"

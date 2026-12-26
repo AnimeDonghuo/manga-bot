@@ -239,8 +239,13 @@ class CommandRouter:
                     pass
 
     async def cmd_about(self, _m: dict[str, Any], _a: list[str]) -> str:
+        if self.ctx.large_file_backend == "mtproto":
+            large = "MTProto ON (bot session; files over 50 MB via MTProto)"
+        else:
+            large = ("MTProto OFF - set LARGE_FILE_BACKEND=mtproto + TELEGRAM_API_ID/HASH "
+                     "on the server (my.telegram.org/apps), then redeploy + /redo")
         return (f"Weibo → Telegram monitor\nVersion: {APP_VERSION}\nOwner ID: {self.ctx.owner_user_id}\n"
-                f"Bot API upload limit: 50 MB\nLarge-file backend: {self.ctx.large_file_backend}")
+                f"Bot API upload limit: 50 MB\nLarge files (>50 MB): {large}")
 
     async def cmd_stats(self, _m: dict[str, Any], _a: list[str]) -> str:
         s = self.ctx.store.stats()
@@ -473,6 +478,10 @@ def _short_error(error: Any) -> str:
         return ""
     text = str(error).splitlines()[0].strip()
     low = text.lower()
+    if "large_file_backend is not mtproto" in low:
+        return "too large (>50MB) \u2014 MTProto OFF; set LARGE_FILE_BACKEND=mtproto, then /redo"
+    if "mtproto upload failed" in low or "mtproto upload returned" in low:
+        return "MTProto upload failed \u2014 check server logs (TELEGRAM_API_ID/HASH?)"
     if "bot api limit" in low or ("exceeds" in low and "limit" in low):
         return "too large (>50MB) \u2014 enable MTProto, then /redo"
     if "no audio" in low:

@@ -24,6 +24,30 @@ log = logging.getLogger("worker")
 IMAGE_PHOTO_LIMIT = 10 * 1024 * 1024  # Bot API sendPhoto limit; larger images go as documents
 
 
+def _photo_target_dims(width: int, height: int) -> tuple[int, int] | None:
+    """Telegram sendPhoto rejects images with w+h > 10000 or aspect ratio > 20:1
+    (PHOTO_INVALID_DIMENSIONS). Returns fitting target dims, or None if already fine."""
+    if width <= 0 or height <= 0:
+        return None
+    if width + height <= 10000 and max(width, height) <= 20 * min(width, height):
+        return None
+    w, h = float(width), float(height)
+    for _ in range(6):
+        if w > 20 * h:
+            w = 20 * h
+        if h > 20 * w:
+            h = 20 * w
+        scale = 9900.0 / (w + h)
+        if scale < 1:
+            w *= scale
+            h *= scale
+        wi, hi = max(1, int(w)), max(1, int(h))
+        if wi + hi <= 10000 and max(wi, hi) <= 20 * min(wi, hi):
+            return wi, hi
+        w, h = float(wi), float(hi)
+    return max(1, int(w)), max(1, int(h))
+
+
 class LargeFileBackendUnavailable(RuntimeError):
     """Raised when a file exceeds the Bot API limit and no approved large-file backend is configured."""
 
@@ -315,6 +339,36 @@ class Worker:
                                 total_chunks=len(chunks),
                                 uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)
 
+    async def _fit_photo(self, path: str) -> str:
+        """Downscale an image Telegram sendPhoto would reject (dims/ratio limits).
+
+        Returns the (possibly new) path to send; the caller cleans up both paths.
+        Best-effort: any probe/ffmpeg failure falls back to the original file.
+        """
+        try:
+            data = await media.probe(path, self.d.ffprobe)
+            stream = next((s for s in (data.get("streams") or []) if s.get("codec_type") == "video"), None)
+            if stream is None:
+                return path
+            target = _photo_target_dims(int(stream.get("width") or 0), int(stream.get("height") or 0))
+        except Exception:  # noqa: BLE001 - probing is advisory only
+            return path
+        if target is None:
+            return path
+        fd, out = tempfile.mkstemp(dir=self.d.download_dir, suffix=".jpg")
+        os.close(fd)
+        try:
+            code, _o, _e = await media._run(
+                [self.d.ffmpeg, "-y", "-v", "error", "-i", path, "-frames:v", "1",
+                 "-vf", f"scale={target[0]}:{target[1]}", "-q:v", "3", out], timeout=120)
+            if code != 0 or not os.path.getsize(out):
+                _rm(out)
+                return path
+        except Exception:  # noqa: BLE001
+            _rm(out)
+            return path
+        return out
+
     async def _do_images(self, job: dict[str, Any]) -> None:
         urls: list[str] = list(job.get("image_urls") or [])
         sent = int(job.get("sent_images", 0))
@@ -323,17 +377,21 @@ class Worker:
         date_label = weibo.post_date_label(str(post.get("created_at_weibo") or post.get("created_at") or ""))
         for i in range(sent, len(urls)):
             path = await self._download_image(urls[i], job)
+            fitted = path
             try:
-                size = os.path.getsize(path)
+                fitted = await self._fit_photo(path)
+                size = os.path.getsize(fitted)
                 # Date in the image description (first image only, like the post text date).
                 caption = f"📅 {date_label}" if (i == 0 and date_label) else None
                 if size <= IMAGE_PHOTO_LIMIT:
-                    msg = await self.d.tg.send_photo(self.d.channel_id, path, caption=caption)
+                    msg = await self.d.tg.send_photo(self.d.channel_id, fitted, caption=caption)
                 else:
-                    msg = await self.d.tg.send_document(self.d.channel_id, path, caption=caption)
+                    msg = await self.d.tg.send_document(self.d.channel_id, fitted, caption=caption)
                 ids.append(int(msg["message_id"]))
             finally:
                 _rm(path)
+                if fitted != path:
+                    _rm(fitted)
             self.d.store.update_job(job["_id"], self.worker_id, sent_images=i + 1, tg_message_ids=ids)
         self.d.store.update_job(job["_id"], self.worker_id, status=st.DONE, tg_message_ids=ids,
                                 uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)

@@ -48,6 +48,13 @@ class MtprotoUploader:
             await self._client.start()
             self._started = True
 
+    async def probe(self) -> str | None:
+        """Start the session (if needed) and return the bot username, to verify the
+        api_id/api_hash + bot-token login works. Raises on failure (caller logs)."""
+        await self.start()
+        me = getattr(self._client, "me", None)
+        return getattr(me, "username", None) if me else None
+
     async def stop(self) -> None:
         async with self._lock:
             if self._started and self._client is not None:

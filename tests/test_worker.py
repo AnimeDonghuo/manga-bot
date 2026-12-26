@@ -306,3 +306,41 @@ def test_redo_videos_scope_only_touches_video_jobs(world, monkeypatch):
     assert world.store.get_job("7453780346:10:resolve")["status"] == st.QUEUED
     assert world.store.get_job("7453780346:10:text")["status"] == st.DONE
     assert world.store.get_job("7453780346:11:text")["status"] == st.DONE
+
+
+@pytest.mark.parametrize("wh,expected", [
+    ((4000, 3000), None),          # already fits
+    ((1080, 1920), None),          # normal portrait fits
+    ((0, 100), None),              # degenerate: leave alone
+    ((8000, 4000), (6600, 3300)), # sum over limit -> scaled to 9900 total
+    ((20000, 500), (9420, 471)),   # ratio + sum violations
+    ((500, 20000), (471, 9420)),
+])
+def test_photo_target_dims(wh, expected):
+    result = wk._photo_target_dims(*wh)
+    assert result == expected
+    if result is not None:
+        assert result[0] + result[1] <= 10000
+        assert max(result) <= 20 * min(result)
+
+
+@needs_ffmpeg
+def test_fit_photo_downscales_oversized_image(world, ffmpeg_bin, ffprobe_bin, tmp_path):
+    import subprocess
+
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    big = tmp_path / "big.jpg"
+    subprocess.run([ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=12000x4000",
+                    "-frames:v", "1", str(big)], check=True)
+    small = tmp_path / "small.jpg"
+    subprocess.run([ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=800x600",
+                    "-frames:v", "1", str(small)], check=True)
+    w = wk.Worker(world, "w1")
+    fitted = run(w._fit_photo(str(big)))
+    assert fitted != str(big)
+    data = run(__import__("media").probe(fitted, ffprobe_bin))
+    stream = next(s for s in data["streams"] if s.get("codec_type") == "video")
+    width, height = int(stream["width"]), int(stream["height"])
+    assert width + height <= 10000 and max(width, height) <= 20 * min(width, height)
+    # Already-fitting images pass through untouched.
+    assert run(w._fit_photo(str(small))) == str(small)
