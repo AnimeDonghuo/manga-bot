@@ -41,6 +41,32 @@ def test_media_kinds_and_urls():
     assert vid.kind == "video" and vid.url == "https://weibo.com/7453780346/2"
 
 
+def test_desktop_shape_pic_infos_images_and_mid_id():
+    post = parse_mblog({"mid": "5379000000000099", "bid": "Pdesk", "text_raw": "x",
+                        "pic_ids": ["b", "a"],
+                        "pic_infos": {"a": {"type": "pic", "largest": {"url": "https://wx1.sinaimg.cn/large/a.jpg"}},
+                                      "b": {"type": "pic", "largest": {"url": "https://wx1.sinaimg.cn/large/b.jpg"}}}},
+                       "7453780346")
+    assert post.post_id == "5379000000000099"
+    assert post.image_urls == ["https://wx1.sinaimg.cn/large/b.jpg",
+                               "https://wx1.sinaimg.cn/large/a.jpg"]  # pic_ids order
+
+
+def test_video_detection_mix_media_and_retweet():
+    mix = parse_mblog({"id": 1, "text_raw": "",
+                       "mix_media_info": {"items": [{"type": "pic", "data": {}}, {"type": "video", "data": {}}]}},
+                      "7453780346")
+    assert mix.has_video is True
+    rt = parse_mblog({"id": 2, "text_raw": "fwd", "page_info": {"type": "repost"},
+                      "retweeted_status": {"id": 3, "text_raw": "orig",
+                                           "pics": [{"large": {"url": "https://wx1.sinaimg.cn/large/r.jpg"}}],
+                                           "page_info": {"type": "video"}}},
+                     "7453780346")
+    assert rt.has_video is True
+    assert rt.image_urls == ["https://wx1.sinaimg.cn/large/r.jpg"]  # falls back to original's pics
+    assert rt.text_raw == "fwd"  # outer text kept exactly, never replaced
+
+
 def test_split_text_exact_round_trip_and_limits():
     text = ("句子一。" * 400) + "\n" + ("word " * 1200) + "🎬" * 3000
     chunks = split_text_exact(text, limit=4096)

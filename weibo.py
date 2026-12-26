@@ -18,7 +18,15 @@ MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 )
+# Desktop Chrome UA for passport.weibo.com and weibo.com routes. Its Chrome version MUST match the
+# fingerprint sent to genvisitor ("Chrome120,0,0,0" below): sending an iPhone UA with a Chrome
+# fingerprint (or vice versa) makes Weibo score the visit as suspicious (confidence drops/walls).
+DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 CONTAINER_API = "https://m.weibo.cn/api/container/getIndex"
+MYMBLOG_API = "https://weibo.com/ajax/statuses/mymblog"
 TELEGRAM_TEXT_LIMIT_UTF16 = 4096
 
 
@@ -115,22 +123,73 @@ class Post:
         return f"https://weibo.com/{self.uid}/{self.bid}"
 
 
-def parse_mblog(mblog: dict[str, Any], uid: str) -> Post:
-    pics = []
+def _pic_urls(mblog: dict[str, Any]) -> list[str]:
+    """Image URLs from either timeline shape.
+
+    m.weibo.cn cards carry ``pics: [{large: {url}, url}]``; weibo.com ``mymblog`` items carry
+    ``pic_ids`` + ``pic_infos: {pid: {largest: {url}}}`` (and sometimes string ``pics``).
+    Video entries in ``pic_infos`` are not images and are skipped here.
+    """
+    pics: list[str] = []
     for pic in mblog.get("pics") or []:
-        url = (pic.get("large") or {}).get("url") or pic.get("url")
+        if isinstance(pic, str):
+            if pic:
+                pics.append(pic)
+            continue
+        if not isinstance(pic, dict):
+            continue
+        large = pic.get("large") if isinstance(pic.get("large"), dict) else {}
+        largest = pic.get("largest") if isinstance(pic.get("largest"), dict) else {}
+        url = large.get("url") or largest.get("url") or pic.get("url")
         if url:
-            pics.append(url)
+            pics.append(str(url))
+    if pics:
+        return pics
+    infos = mblog.get("pic_infos") or {}
+    if isinstance(infos, dict) and infos:
+        for pid in mblog.get("pic_ids") or list(infos):
+            info = infos.get(pid)
+            if not isinstance(info, dict) or info.get("type") == "video":
+                continue
+            largest = info.get("largest") if isinstance(info.get("largest"), dict) else {}
+            large = info.get("large") if isinstance(info.get("large"), dict) else {}
+            url = largest.get("url") or large.get("url") or info.get("url")
+            if url:
+                pics.append(str(url))
+    return pics
+
+
+def _has_video(mblog: dict[str, Any]) -> bool:
     page_info = mblog.get("page_info") or {}
-    has_video = page_info.get("type") == "video" or page_info.get("object_type") == "video"
+    if page_info.get("type") == "video" or page_info.get("object_type") == "video" or page_info.get("media_info"):
+        return True
+    mix = (mblog.get("mix_media_info") or {}).get("items") or []
+    if any(isinstance(i, dict) and i.get("type") not in ("pic", None) for i in mix):  # yt-dlp treats non-pic mix media as video
+        return True
+    infos = mblog.get("pic_infos") or {}
+    if isinstance(infos, dict) and any(isinstance(v, dict) and v.get("type") == "video" for v in infos.values()):
+        return True
+    retweeted = mblog.get("retweeted_status")
+    return isinstance(retweeted, dict) and _has_video(retweeted)
+
+
+def parse_mblog(mblog: dict[str, Any], uid: str) -> Post:
+    post_id = str(mblog.get("id") or mblog.get("mid") or mblog.get("idstr") or "")
+    if not post_id:
+        raise ValueError("mblog without id/mid/idstr")
+    pics = _pic_urls(mblog)
+    if not pics:
+        retweeted = mblog.get("retweeted_status")
+        if isinstance(retweeted, dict):  # repost of an image post: outer mblog has no pics of its own
+            pics = _pic_urls(retweeted)
     return Post(
-        post_id=str(mblog["id"]),
-        bid=str(mblog.get("bid") or mblog["id"]),
+        post_id=post_id,
+        bid=str(mblog.get("bid") or mblog.get("mblogid") or post_id),
         uid=uid,
         created_at=str(mblog.get("created_at") or ""),
         text_raw=mblog.get("text_raw") if isinstance(mblog.get("text_raw"), str) else str(mblog.get("text") or ""),
         image_urls=pics,
-        has_video=has_video,
+        has_video=_has_video(mblog),
     )
 
 
@@ -142,10 +201,56 @@ def _has_session_cookie(client: httpx.AsyncClient) -> bool:
     return any(c.name == "SUB" for c in client.cookies.jar)
 
 
+def parse_cookie_header(raw: str) -> dict[str, str]:
+    """Parse a Cookie header (with or without a leading ``Cookie:``) into name -> value.
+
+    Values may themselves contain ``=`` (padding) and may be quoted.
+    """
+    s = (raw or "").strip()
+    if s.lower().startswith("cookie:"):
+        s = s[len("cookie:"):].strip()
+    out: dict[str, str] = {}
+    for part in s.split(";"):
+        name, sep, value = part.partition("=")
+        name = name.strip()
+        if not sep or not name:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        out[name] = value
+    return out
+
+
+def apply_login_cookie(client: httpx.AsyncClient, raw: str) -> bool:
+    """Install a logged-in browser cookie (WEIBO_COOKIE) on the client for both Weibo hosts.
+
+    Timeline routes (m.weibo.cn container API and weibo.com mymblog) reject anonymous/guest
+    sessions with ok=-100; a real ``SUB`` from a logged-in browser session is required.
+    Returns True when a cookie was applied; raises WeiboApiError when one was supplied
+    without a usable SUB so the mistake is obvious instead of a mysterious ok=-100 loop.
+    """
+    cookies = parse_cookie_header(raw)
+    if not cookies:
+        return False
+    if not cookies.get("SUB"):
+        raise WeiboApiError(
+            "WEIBO_COOKIE contains no SUB=...; copy the full Cookie header from a logged-in "
+            "m.weibo.cn getIndex request (see README)")
+    for domain in (".weibo.cn", ".weibo.com"):
+        for name, value in cookies.items():
+            if value:
+                client.cookies.set(name, value, domain=domain, path="/")
+    return True
+
+
 async def visitor_flow(client: httpx.AsyncClient) -> None:
     """Weibo guest session, same exchange yt-dlp uses: genvisitor -> visitor?a=incarnate.
 
-    The second call sets the SUB cookie that the timeline API requires (ok=-100 without it).
+    The second call sets a guest SUB cookie. That opens weibo.com single-post/video routes
+    (which is all yt-dlp needs), but it does NOT reliably open timeline listing: m.weibo.cn
+    answers ok=-100 to guest sessions. Timelines need a logged-in WEIBO_COOKIE (see
+    ``apply_login_cookie``); this flow remains only as the no-cookie fallback.
     """
     import json as _json
     import random as _random
@@ -154,7 +259,7 @@ async def visitor_flow(client: httpx.AsyncClient) -> None:
                       "screenInfo": "1920*1080*24", "plugins": ""}, separators=(",", ":"))
     gen = await client.post("https://passport.weibo.com/visitor/genvisitor",
                             data={"cb": "gen_callback", "fp": fp},
-                            headers={"User-Agent": MOBILE_UA, "Referer": "https://passport.weibo.com/"})
+                            headers={"User-Agent": DESKTOP_UA, "Referer": "https://passport.weibo.com/"})
     gen.raise_for_status()
     text = gen.text
     payload = _json.loads(text[text.index("(") + 1: text.rindex(")")])
@@ -166,7 +271,7 @@ async def visitor_flow(client: httpx.AsyncClient) -> None:
                            params={"a": "incarnate", "t": tid, "w": 3 if data.get("new_tid") else 2,
                                    "c": f"{int(data.get('confidence', 100)):03d}", "gc": "",
                                    "cb": "cross_domain", "from": "weibo", "_rand": _random.random()},
-                           headers={"User-Agent": MOBILE_UA, "Referer": "https://passport.weibo.com/"})
+                           headers={"User-Agent": DESKTOP_UA, "Referer": "https://passport.weibo.com/"})
     inc.raise_for_status()
     # The session cookies are issued for the passport/weibo.com domain. Mirror them onto weibo.cn so the
     # m.weibo.cn timeline API receives them (cookie jars refuse cross-domain Set-Cookie from passport).
@@ -176,7 +281,11 @@ async def visitor_flow(client: httpx.AsyncClient) -> None:
 
 
 async def warm_guest(client: httpx.AsyncClient, uid: str) -> None:
-    """Visit the profile page, then establish the guest session (SUB cookie) if it is missing."""
+    """Visit the profile page, then establish the guest session (SUB cookie) if it is missing.
+
+    Callers with a logged-in WEIBO_COOKIE skip this entirely: the profile page can redirect to a
+    visitor-challenge page whose cookies must never overwrite the login SUB.
+    """
     resp = await client.get(f"https://m.weibo.cn/u/{uid}", headers={"User-Agent": MOBILE_UA})
     resp.raise_for_status()
     if not _has_session_cookie(client):
@@ -188,7 +297,8 @@ async def fetch_page(client: httpx.AsyncClient, uid: str, since_id: str | None =
     params = {"containerid": f"107603{uid}"}
     if since_id:
         params["since_id"] = since_id
-    headers = {"User-Agent": MOBILE_UA, "Referer": f"https://m.weibo.cn/u/{uid}", "X-Requested-With": "XMLHttpRequest"}
+    headers = {"User-Agent": MOBILE_UA, "Referer": f"https://m.weibo.cn/u/{uid}",
+               "X-Requested-With": "XMLHttpRequest", "MWeibo-Pwa": "1"}
     xsrf = client.cookies.get("XSRF-TOKEN")
     if xsrf:
         headers["X-XSRF-TOKEN"] = xsrf
@@ -208,19 +318,51 @@ async def fetch_page(client: httpx.AsyncClient, uid: str, since_id: str | None =
     return posts, str(next_since) if next_since else None
 
 
-async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1) -> list[Post]:
-    """Newest-first posts across up to ``max_pages`` pages (used by /redo for history)."""
+async def fetch_desktop_page(client: httpx.AsyncClient, uid: str, page: int = 1,
+                             since_id: str | None = None) -> tuple[list[Post], str | None]:
+    """One page of the desktop timeline (``weibo.com/ajax/statuses/mymblog``).
+
+    Same mblog objects as the mobile API, in ``data.list`` instead of ``data.cards[]``;
+    pagination is page-number based with a ``since_id`` cursor (empty string = last page).
+    """
+    params: dict[str, Any] = {"uid": uid, "page": page, "feature": 0}
+    if since_id:
+        params["since_id"] = since_id
+    headers = {"User-Agent": DESKTOP_UA, "Referer": f"https://weibo.com/u/{uid}",
+               "X-Requested-With": "XMLHttpRequest"}
+    xsrf = client.cookies.get("XSRF-TOKEN")
+    if xsrf:
+        headers["X-XSRF-TOKEN"] = xsrf
+    resp = await client.get(MYMBLOG_API, params=params, headers=headers)
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:  # 403 = "please log in" wall on this route
+        raise WeiboApiError(f"desktop timeline API HTTP {exc.response.status_code} (login required)") from exc
+    body = resp.json()
+    if body.get("ok") != 1:
+        msg = str(body.get("msg") or body.get("message") or "no timeline data")
+        raise WeiboApiError(f"desktop timeline API returned ok={body.get('ok')}: {msg[:120]}")
+    data = body.get("data") or {}
+    posts: list[Post] = []
+    for mblog in data.get("list") or []:
+        if isinstance(mblog, dict) and (mblog.get("id") or mblog.get("mid") or mblog.get("idstr")):
+            posts.append(parse_mblog(mblog, uid))
+    next_since = data.get("since_id")
+    return posts, str(next_since) if next_since else None
+
+
+async def _list_mobile(client: httpx.AsyncClient, uid: str, max_pages: int, logged_in: bool) -> list[Post]:
     out: list[Post] = []
     seen: set[str] = set()
     since: str | None = None
-    await warm_guest(client, uid)
     for _ in range(max_pages):
         try:
             posts, since = await fetch_page(client, uid, since)
         except WeiboApiError as exc:
-            if "ok=-100" not in str(exc) or since is not None:
+            if logged_in or "ok=-100" not in str(exc) or since is not None:
                 raise
-            # Session expired or was never issued: establish a fresh guest session and retry once.
+            # Guest session expired or was never issued: mint a fresh one and retry once.
+            # (Never done with a login cookie: a guest SUB would overwrite the login SUB.)
             await visitor_flow(client)
             posts, since = await fetch_page(client, uid, since)
         for p in posts:
@@ -230,6 +372,62 @@ async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1) ->
         if not since:
             break
     return out
+
+
+async def _list_desktop(client: httpx.AsyncClient, uid: str, max_pages: int) -> list[Post]:
+    out: list[Post] = []
+    seen: set[str] = set()
+    since: str | None = None
+    for page in range(1, max_pages + 1):
+        posts, since = await fetch_desktop_page(client, uid, page=page, since_id=since)
+        for p in posts:
+            if p.post_id not in seen:
+                seen.add(p.post_id)
+                out.append(p)
+        if not since:
+            break
+    return out
+
+
+def _route_error(exc: Exception, route: str) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"{route} timeline API HTTP {exc.response.status_code}"
+    return str(exc)[:160]
+
+
+async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1,
+                     cookie: str | None = None) -> list[Post]:
+    """Newest-first posts across up to ``max_pages`` pages (used by /redo for history).
+
+    With ``cookie`` (a logged-in WEIBO_COOKIE containing SUB=...) the login session is used
+    as-is and the guest visitor flow is never allowed to overwrite it. The mobile container
+    API is tried first; on failure the desktop mymblog route is tried with the same session.
+    Without a cookie, a guest visitor session is established (which current m.weibo.cn
+    timelines reject with ok=-100) and the desktop route is attempted before giving up with
+    an error that names the missing/expired WEIBO_COOKIE fix.
+    """
+    logged_in = apply_login_cookie(client, cookie) if cookie else False
+    if not logged_in:
+        try:
+            await warm_guest(client, uid)
+        except httpx.HTTPError:
+            # Profile warm-up is best-effort (a flagged IP can 403/432 it); the route attempts
+            # below surface the real error if they fail too.
+            pass
+    try:
+        return await _list_mobile(client, uid, max_pages, logged_in)
+    except (WeiboApiError, httpx.HTTPStatusError) as mobile_exc:
+        try:
+            return await _list_desktop(client, uid, max_pages)
+        except (WeiboApiError, httpx.HTTPStatusError) as desktop_exc:
+            hint = ("WEIBO_COOKIE appears expired or invalid; copy a fresh Cookie header from a "
+                    "logged-in m.weibo.cn getIndex request (see README)"
+                    if logged_in else
+                    "set WEIBO_COOKIE to a logged-in browser Cookie header containing SUB=... "
+                    "(see README); guest visitor cookies no longer open timelines (ok=-100)")
+            raise WeiboApiError(
+                f"timeline unavailable: mobile: {_route_error(mobile_exc, 'mobile')}; "
+                f"desktop: {_route_error(desktop_exc, 'desktop')}. {hint}") from None
 
 
 # ---------------------------------------------------------------- renditions
@@ -320,7 +518,24 @@ def _fps_str(fps: float) -> str:
     return str(int(fps)) if fps and float(fps).is_integer() else (f"{fps:g}" if fps else "")
 
 
-def _ydl_options(download_dir: str, outtmpl_name: str, proxy: str | None, ffmpeg: str) -> dict[str, Any]:
+def _yt_headers(cookie: str | None = None) -> dict[str, str]:
+    """HTTP headers for yt-dlp's Weibo extractor.
+
+    The desktop Chrome UA matters: yt-dlp derives its genvisitor fingerprint browser string
+    from this UA, so UA and fingerprint stay consistent (yt-dlp's own visitor flow then works
+    for the weibo.com single-post routes). A logged-in WEIBO_COOKIE, when configured, is sent
+    as-is so statuses/show answers directly instead of bouncing through the guest flow.
+    """
+    headers = {"User-Agent": DESKTOP_UA, "Referer": "https://weibo.com/"}
+    if cookie:
+        parsed = parse_cookie_header(cookie)
+        if parsed.get("SUB"):
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in parsed.items() if v)
+    return headers
+
+
+def _ydl_options(download_dir: str, outtmpl_name: str, proxy: str | None, ffmpeg: str,
+                 cookie: str | None = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "outtmpl": f"{download_dir}/{outtmpl_name}.%(ext)s",
         "quiet": True,
@@ -331,18 +546,20 @@ def _ydl_options(download_dir: str, outtmpl_name: str, proxy: str | None, ffmpeg
         "retries": 5,
         "fragment_retries": 5,
         "socket_timeout": 30,
+        "http_headers": _yt_headers(cookie),
     }
     if proxy:
         opts["proxy"] = proxy
     return opts
 
 
-async def extract_formats(url: str, proxy: str | None = None) -> dict[str, Any]:
+async def extract_formats(url: str, proxy: str | None = None, cookie: str | None = None) -> dict[str, Any]:
     """Run yt-dlp extraction (no download) and return the info dict. Runs in a thread."""
     import yt_dlp
 
     def _run() -> dict[str, Any]:
-        opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+        opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+                "http_headers": _yt_headers(cookie)}
         if proxy:
             opts["proxy"] = proxy
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -354,7 +571,7 @@ async def extract_formats(url: str, proxy: str | None = None) -> dict[str, Any]:
 async def download_rendition(
     url: str, rendition: Rendition, download_dir: str, name: str,
     proxy: str | None = None, ffmpeg: str = "ffmpeg",
-    progress: Callable[[str], None] | None = None,
+    progress: Callable[[str], None] | None = None, cookie: str | None = None,
 ) -> str:
     """Download one rendition with yt-dlp (ffmpeg merges separate streams without re-encoding)."""
     import yt_dlp
@@ -364,7 +581,7 @@ async def download_rendition(
         import os
         for stale in glob.glob(f"{download_dir}/{name}.*"):  # never pick up leftovers from an earlier attempt
             os.unlink(stale)
-        opts = _ydl_options(download_dir, name, proxy, ffmpeg)
+        opts = _ydl_options(download_dir, name, proxy, ffmpeg, cookie=cookie)
         opts["format"] = rendition.format_id
         if progress:
             opts["progress_hooks"] = [lambda d: progress(str(d.get("status")))]

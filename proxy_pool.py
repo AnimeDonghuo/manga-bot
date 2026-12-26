@@ -98,8 +98,9 @@ class CheckResult:
         return f"{status} {redact_proxy(self.proxy)} stage={self.stage}" + (f" error={self.error}" if self.error else "")
 
 
-async def check_proxy(proxy: str, test_uid: str) -> CheckResult:
+async def check_proxy(proxy: str, test_uid: str, cookie: str | None = None) -> CheckResult:
     """Run the three-stage check. Any failure returns a CheckResult with ok=False."""
+    secrets = tuple(s for s in (proxy, cookie or "") if s)
     try:
         async with httpx.AsyncClient(proxy=proxy, timeout=30, follow_redirects=True,
                                      headers={"User-Agent": MOBILE_UA}) as client:
@@ -107,18 +108,18 @@ async def check_proxy(proxy: str, test_uid: str) -> CheckResult:
             page = await client.get("https://m.weibo.cn/")
             if page.status_code >= 400:
                 return CheckResult(proxy, False, "weibo_page", f"HTTP {page.status_code}")
-            # Stage 2: latest-post API
+            # Stage 2: latest-post API (needs WEIBO_COOKIE from the env, like the bot itself)
             try:
-                posts = await list_posts(client, test_uid, max_pages=1)
+                posts = await list_posts(client, test_uid, max_pages=1, cookie=cookie)
             except Exception as exc:  # noqa: BLE001 - reported redacted
-                return CheckResult(proxy, False, "latest_post_api", redact(exc, (proxy,))[:200])
+                return CheckResult(proxy, False, "latest_post_api", redact(exc, secrets)[:300])
             if not posts:
                 return CheckResult(proxy, False, "latest_post_api", "no posts returned")
             # Stage 3: actual latest video bytes
             video_post = next((p for p in posts if p.has_video), None)
             if video_post is None:
                 return CheckResult(proxy, False, "latest_video", "no video post on first page")
-            url = await _first_video_url(video_post.url, proxy)
+            url = await _first_video_url(video_post.url, proxy, cookie=cookie)
             if not url:
                 return CheckResult(proxy, False, "latest_video", "no video format url")
             got = 0
@@ -136,20 +137,20 @@ async def check_proxy(proxy: str, test_uid: str) -> CheckResult:
         return CheckResult(proxy, False, "connect", redact(type(exc).__name__ + ": " + str(exc), (proxy,))[:200])
 
 
-async def _first_video_url(post_url: str, proxy: str) -> str | None:
+async def _first_video_url(post_url: str, proxy: str, cookie: str | None = None) -> str | None:
     from weibo import extract_formats
 
-    info = await extract_formats(post_url, proxy=proxy)
+    info = await extract_formats(post_url, proxy=proxy, cookie=cookie)
     formats = [f for f in info.get("formats") or [] if f.get("vcodec") not in (None, "none") and f.get("url")]
     if not formats:
         return None
     return str(min(formats, key=lambda f: f.get("height") or 10**9)["url"])
 
 
-async def check_all(proxies: list[str], test_uid: str) -> list[CheckResult]:
+async def check_all(proxies: list[str], test_uid: str, cookie: str | None = None) -> list[CheckResult]:
     results = []
     for p in proxies:
-        results.append(await check_proxy(p, test_uid))
+        results.append(await check_proxy(p, test_uid, cookie=cookie))
     return results
 
 
@@ -158,7 +159,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if not proxies:
         print("no valid proxies in file", file=sys.stderr)
         return 1
-    results = asyncio.run(check_all(proxies, args.test_uid))
+    results = asyncio.run(check_all(proxies, args.test_uid, cookie=os.environ.get("WEIBO_COOKIE") or None))
     verified = [{"url": r.proxy, "checked_stages": ["weibo_page", "latest_post_api", "latest_video"]}
                 for r in results if r.ok]
     for r in results:

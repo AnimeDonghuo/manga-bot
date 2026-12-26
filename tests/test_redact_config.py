@@ -39,3 +39,25 @@ def test_settings_repr_hides_secrets():
     s = Settings.from_env({"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHANNEL_ID": "-1", "OWNER_USER_ID": "1",
                            "MONGODB_URI": "mongodb://u:pw@h", "MONGODB_DB": "d"})
     assert TOKEN not in repr(s) and "pw@h" not in repr(s)
+
+
+def test_weibo_cookie_env_accepted_and_secret():
+    cookie = "SUB=_2A25loginvalue; SUBP=003xyz; _T_WM=abc"
+    s = Settings.from_env({"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHANNEL_ID": "-1", "OWNER_USER_ID": "1",
+                           "MONGODB_URI": "mongodb://x", "MONGODB_DB": "d", "WEIBO_COOKIE": cookie})
+    assert s.weibo_cookie == cookie
+    assert cookie in s.secrets            # log redaction covers it
+    assert "loginvalue" not in repr(s)    # repr=False field
+
+
+def test_weibo_cookie_without_sub_is_rejected_at_startup():
+    with pytest.raises(ConfigError) as exc:
+        Settings.from_env({"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHANNEL_ID": "-1", "OWNER_USER_ID": "1",
+                           "MONGODB_URI": "mongodb://x", "MONGODB_DB": "d", "WEIBO_COOKIE": "FOO=bar"})
+    assert "WEIBO_COOKIE" in str(exc.value) and "SUB=" in str(exc.value)
+
+
+def test_redact_hides_weibo_sub_cookie_values():
+    out = redact("Cookie: SUB=_2A25secretvalue; SUBP=003xyz; XSRF-TOKEN=tok123; other=keep")
+    assert "_2A25secretvalue" not in out and "003xyz" not in out and "tok123" not in out
+    assert "other=keep" in out

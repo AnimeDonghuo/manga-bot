@@ -153,14 +153,14 @@ def _fake_video_world(world, ffmpeg_bin, tmp_path, monkeypatch, formats_height=7
     src = make_video(ffmpeg_bin, str(tmp_path / "source.mp4"), height=formats_height, width=formats_height * 16 // 9, seconds=3)
     downloads = []
 
-    async def fake_extract(url, proxy=None):
+    async def fake_extract(url, proxy=None, cookie=None):
         return {"formats": [
             {"format_id": f"mp4_{formats_height}p", "height": formats_height, "width": formats_height * 16 // 9,
              "fps": 30, "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "ext": "mp4", "tbr": 1000},
             {"format_id": "subs", "ext": "vtt", "vcodec": "none", "acodec": "none"},
         ]}
 
-    async def fake_download(url, rendition, download_dir, name, proxy=None, ffmpeg="ffmpeg", progress=None):
+    async def fake_download(url, rendition, download_dir, name, proxy=None, ffmpeg="ffmpeg", progress=None, cookie=None):
         downloads.append(rendition.format_id)
         dest = os.path.join(download_dir, name + ".mp4")
         shutil.copy(src, dest)

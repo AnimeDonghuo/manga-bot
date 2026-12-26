@@ -62,6 +62,11 @@ class App:
         self.store.ensure_indexes()
         recovered = self.store.recover_stale()
         log.info("startup: recovered %d interrupted jobs", recovered)
+        if getattr(self.s, "weibo_cookie", ""):
+            log.info("weibo timeline auth: WEIBO_COOKIE configured")
+        else:
+            log.info("weibo timeline auth: no WEIBO_COOKIE set (guest-only; timeline listing will "
+                     "likely fail with ok=-100 - see README 'Weibo login cookie')")
         self.tg = TelegramClient(self.s.bot_token)
         await self.tg.__aenter__()
         bot_api = BotApiUploader(self.tg)
@@ -82,7 +87,8 @@ class App:
         wid = f"w-{uuid.uuid4().hex[:12]}"
         deps = Deps(store=self.store, blobs=self.blobs, tg=self.tg, uploader=self._uploader, selector=self.selector,
                     channel_id=self.s.channel_id, ffmpeg=self.s.ffmpeg, ffprobe=self.s.ffprobe,
-                    download_dir=self.s.download_dir, poll_interval=self.s.poll_interval)
+                    download_dir=self.s.download_dir, poll_interval=self.s.poll_interval,
+                    weibo_cookie=getattr(self.s, "weibo_cookie", "") or "")
         return Worker(deps, wid)
 
     def _start_worker_generation(self) -> None:
@@ -121,10 +127,12 @@ class App:
     async def _telegram_loop(self) -> None:
         assert self.tg and self.router
         backoff = 1
+        conflicts = 0
         while not self.stop_event.is_set():
             try:
                 updates = await self.tg.get_updates(self.store.get_offset())
                 backoff = 1
+                conflicts = 0
                 for upd in updates:
                     msg = upd.get("message")
                     if msg:
@@ -137,9 +145,17 @@ class App:
                 raise
             except Exception as exc:  # noqa: BLE001
                 if getattr(exc, "code", None) == 409:
-                    # Another instance is long-polling this bot (e.g. the previous deploy still running).
-                    # Only one instance may poll; back off instead of hammering the API.
-                    log.warning("getUpdates conflict: another bot instance is polling; waiting 30s")
+                    # Another instance is long-polling this bot (e.g. the previous deploy still running,
+                    # a second service, or a local `python main.py`), or a webhook is set for this token.
+                    # Only one getUpdates consumer may exist per token; code cannot stop the other
+                    # instance, so back off (never hammer, never crash-loop) and say so loudly.
+                    conflicts += 1
+                    log.warning("getUpdates conflict #%d: another poller/webhook is using this bot token; "
+                                "waiting 30s (%s)", conflicts, redact(exc, self.s.secrets))
+                    if conflicts >= 3:
+                        log.error("getUpdates still conflicting after %d tries: bot commands will not arrive "
+                                  "until the duplicate instance is stopped (old deploy/local run) or the "
+                                  "webhook is removed - only ONE instance may poll this token", conflicts)
                     await asyncio.sleep(30)
                     continue
                 log.error("telegram poll error: %s", redact(exc, self.s.secrets))

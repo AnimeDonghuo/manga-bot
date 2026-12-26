@@ -130,3 +130,146 @@ def test_non_ok_response_is_an_error_not_silent_empty():
     with pytest.raises(weibo.WeiboApiError) as exc:
         _run(go())
     assert "visitor required" in str(exc.value)
+
+
+LOGIN_COOKIE = "SUB=_2A25login; SUBP=003login; _T_WM=wm123"
+
+
+def test_parse_cookie_header_variants():
+    parsed = weibo.parse_cookie_header("Cookie: SUB=a=b==; SUBP='x y'; EMPTY=; bare")
+    assert parsed["SUB"] == "a=b=="          # '=' inside the value is kept
+    assert parsed["SUBP"] == "x y"           # quotes stripped
+    assert parsed["EMPTY"] == ""
+    assert "bare" not in parsed
+
+
+def test_logged_in_cookie_used_and_guest_flow_never_touches_it():
+    """With WEIBO_COOKIE set, the login SUB goes to m.weibo.cn and no visitor mint overwrites it."""
+    calls = []
+
+    def handler(request):
+        host, path = request.url.host, request.url.path
+        calls.append(f"{request.method} {host}{path}")
+        if host == "passport.weibo.com":
+            return httpx.Response(200, text="cross_domain()",
+                                  headers={"set-cookie": "SUB=guest; Path=/; Domain=.weibo.com"})
+        if host == "m.weibo.cn" and path == "/api/container/getIndex":
+            assert "SUB=_2A25login" in request.headers.get("cookie", "")
+            assert request.headers.get("mweibo-pwa") == "1"
+            return httpx.Response(200, json=PAGE1)
+        return httpx.Response(404)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1, cookie=LOGIN_COOKIE)
+    posts = _run(go())
+    assert [p.post_id for p in posts] == ["5379987788267776", "5379000000000001"]
+    assert not any("passport.weibo.com" in c for c in calls)   # login session used as-is
+
+
+def test_mobile_wall_falls_back_to_desktop_mymblog_with_cookie():
+    """m.weibo.cn ok=-100 -> weibo.com/ajax/statuses/mymblog (data.list + pic_infos shape)."""
+    desk = {"id": 5379000000000099, "bid": "Pdesk", "created_at": "Fri Dec 26",
+            "text_raw": "desktop raw  text", "pic_ids": ["p1", "p2", "v1"],
+            "pic_infos": {
+                "p1": {"type": "pic", "largest": {"url": "https://wx1.sinaimg.cn/large/p1.jpg"}},
+                "p2": {"type": "pic", "url": "https://wx1.sinaimg.cn/large/p2.jpg"},
+                "v1": {"type": "video", "largest": {"url": "https://wx1.sinaimg.cn/thumb/v1.jpg"}}}}
+    desk2 = {"id": "5379000000000098", "bid": "Pdesk2", "text_raw": "page two",
+             "page_info": {"type": "video", "media_info": {"duration": 10}}}
+    pages = []
+    calls = []
+
+    def handler(request):
+        host, path = request.url.host, request.url.path
+        calls.append(f"{request.method} {host}{path}")
+        if host == "passport.weibo.com":
+            return httpx.Response(200, text="cross_domain()")
+        if host == "m.weibo.cn" and path == "/api/container/getIndex":
+            return httpx.Response(200, json={"ok": -100, "msg": ""})
+        if host == "weibo.com" and path == "/ajax/statuses/mymblog":
+            assert "SUB=_2A25login" in request.headers.get("cookie", "")
+            assert request.url.params["uid"] == "7453780346"
+            pages.append((request.url.params.get("page"), request.url.params.get("since_id")))
+            if request.url.params.get("page") == "1":
+                return httpx.Response(200, json={"ok": 1, "data": {"list": [desk], "since_id": "CUR2"}})
+            assert request.url.params.get("since_id") == "CUR2"
+            return httpx.Response(200, json={"ok": 1, "data": {"list": [desk2], "since_id": ""}})
+        return httpx.Response(404)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=2, cookie=LOGIN_COOKIE)
+    posts = _run(go())
+    assert [p.post_id for p in posts] == ["5379000000000099", "5379000000000098"]
+    assert posts[0].text_raw == "desktop raw  text"
+    assert posts[0].image_urls == ["https://wx1.sinaimg.cn/large/p1.jpg",
+                                   "https://wx1.sinaimg.cn/large/p2.jpg"]  # video pic_info not sent as image
+    assert posts[0].has_video is True and posts[1].has_video is True
+    assert pages == [("1", None), ("2", "CUR2")]
+    assert not any("passport.weibo.com" in c for c in calls)   # guest flow must not overwrite login SUB
+
+
+def test_guest_only_and_both_routes_fail_error_names_weibo_cookie_fix():
+    """The live Koyeb failure mode: guest SUB minted, mobile still ok=-100, desktop 403."""
+    mock = MockWeibo(visitor_works=False)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock.handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1)
+    with pytest.raises(weibo.WeiboApiError) as exc:
+        _run(go())
+    msg = str(exc.value)
+    assert "ok=-100" in msg          # the mobile wall is visible, not hidden
+    assert "WEIBO_COOKIE" in msg     # and the fix is named
+
+
+def test_cookie_without_sub_fails_before_any_request():
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(MockWeibo().handler)) as c:
+            return await weibo.list_posts(c, "7453780346", cookie="FOO=bar; SUBP=only")
+    with pytest.raises(weibo.WeiboApiError) as exc:
+        _run(go())
+    assert "SUB=" in str(exc.value)
+
+
+def test_guest_warmup_403_still_tries_routes():
+    """Profile warm-up failing (403) must not abort listing before the desktop route is tried."""
+    def handler(request):
+        host, path = request.url.host, request.url.path
+        if host == "m.weibo.cn" and path.startswith("/u/"):
+            return httpx.Response(403, text="forbidden")
+        if host == "m.weibo.cn" and path == "/api/container/getIndex":
+            return httpx.Response(200, json={"ok": -100, "msg": ""})
+        if host == "weibo.com" and path == "/ajax/statuses/mymblog":
+            desk = {"id": "5379000000000097", "bid": "Pwarm", "text_raw": "via desktop"}
+            return httpx.Response(200, json={"ok": 1, "data": {"list": [desk], "since_id": ""}})
+        return httpx.Response(404)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1)
+    posts = _run(go())
+    assert [p.post_id for p in posts] == ["5379000000000097"]
+
+
+def test_visitor_flow_ua_matches_fingerprint_chrome_version():
+    """genvisitor fp claims Chrome120; the UA must claim the same (yt-dlp derives fp from UA)."""
+    mock = MockWeibo()
+    seen = []
+    orig = mock.handler
+
+    def capturing(request):
+        if request.url.path == "/visitor/genvisitor":
+            seen.append((request.headers.get("user-agent", ""), request.content.decode()))
+        return orig(request)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capturing), follow_redirects=True) as c:
+            return await weibo.list_posts(c, "7453780346", max_pages=1)
+    _run(go())
+    assert seen, "genvisitor was never called"
+    ua, body = seen[0]
+    import urllib.parse
+
+    assert "Chrome/120" in ua and "Chrome120,0,0,0" in urllib.parse.unquote_plus(body)

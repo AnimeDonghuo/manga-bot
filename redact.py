@@ -8,6 +8,8 @@ _PATTERNS = [
     (re.compile(r"mongodb(?:\+srv)?://[^\s'\"<>]+"), "<redacted-mongo-uri>"),
     # scheme://user:password@host for http/socks proxies
     (re.compile(r"((?:https?|socks4a?|socks5h?)://)[^\s/@'\"]+:[^\s/@'\"]+@"), r"\1<redacted>@"),
+    # Weibo session cookies (WEIBO_COOKIE is a login credential)
+    (re.compile(r"\b(SUBP?|XSRF-TOKEN)=[^;\s,'\"]+"), r"\1=<redacted>"),
     # generic key=value secrets
     (re.compile(r"(?i)(password|passwd|api_hash|secret|token)([=:]\s*)[^\s,'\"&]+"), r"\1\2<redacted>"),
 ]

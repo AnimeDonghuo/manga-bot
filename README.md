@@ -8,7 +8,7 @@ State lives in MongoDB (metadata + GridFS media), so restarts and redeploys do n
 | File | Purpose |
 |---|---|
 | `main.py` | Entrypoint: web server, Telegram command loop, poller, workers, SIGTERM handling |
-| `weibo.py` | Feed-input validation, post listing (guest cookies via m.weibo.cn), `text_raw` handling, dynamic rendition enumeration, yt-dlp download |
+| `weibo.py` | Feed-input validation, post listing (m.weibo.cn container API with weibo.com `mymblog` fallback; logged-in `WEIBO_COOKIE`, guest-visitor fallback), `text_raw` handling, dynamic rendition enumeration, yt-dlp download |
 | `media.py` | ffprobe verification, faststart check/remux (stream copy), Telegram-sized thumbnails, SHA-256 |
 | `store.py` | MongoDB state: unique job IDs (idempotency), leases, recovery, redo/force rules |
 | `worker.py` | Pipeline: baseline polling, text/image/video jobs, GridFS durable copies, upload limits |
@@ -23,9 +23,28 @@ State lives in MongoDB (metadata + GridFS media), so restarts and redeploys do n
 
 Required: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`, `OWNER_USER_ID`, `MONGODB_URI`, `MONGODB_DB`.
 Optional: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (needed for MTProto large-file uploads),
+`WEIBO_COOKIE` (logged-in Weibo cookie, must contain `SUB=...` — effectively required to monitor feeds, see below),
 `WEIBO_PROXY_FILE` (default `proxies.txt`), `WEIBO_PROXY_POOL` (default `proxy_pool.json`), `PORT` (default 8080),
 `DASHBOARD_PASSWORD` (enables the dashboard; user is `owner`), `LARGE_FILE_BACKEND` (`none` by default),
 `POLL_INTERVAL_SECONDS` (default 300), `DOWNLOAD_DIR`, `FFMPEG_PATH`, `FFPROBE_PATH`.
+
+## Weibo login cookie (required for monitoring)
+
+Timeline listing (`m.weibo.cn/api/container/getIndex`) rejects anonymous/guest sessions with
+`ok=-100` ("no timeline data") — the guest visitor handshake alone no longer opens timelines.
+Set `WEIBO_COOKIE` to the full `Cookie:` header from a logged-in browser session:
+
+1. Log in to Weibo in a browser (a small/secondary account is enough) and open `https://m.weibo.cn/u/<any-uid>`.
+2. DevTools (F12) → **Network** → reload → click the `getIndex` request (XHR/fetch, not the `OPTIONS` preflight).
+3. Copy the whole `Cookie:` request-header value (it contains `SUB=_2A25...; SUBP=...; ...`).
+4. Put it in the host secret `WEIBO_COOKIE` (Koyeb: service secrets). Never commit it, never paste it in git/logs/chat.
+   Do not use "log out" in that browser afterwards — that kills the cookie; just close the tab.
+
+The cookie is sent as-is to `m.weibo.cn` (primary) and `weibo.com/ajax/statuses/mymblog` (fallback),
+and to yt-dlp for video extraction. If a feed shows `last_error` mentioning `WEIBO_COOKIE`/`ok=-100`,
+the cookie has expired — repeat the steps above (typically every few weeks/months). Without it, the
+bot still starts and health checks pass, but polling fails and nothing reaches Telegram.
+`proxy_pool.py check` uses the same `WEIBO_COOKIE` from the environment.
 
 ## Commands (owner only)
 
@@ -41,6 +60,10 @@ Optional: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (needed for MTProto large-file 
 - Health check: HTTP `GET /healthz` on the service port (liveness). Use `GET /readyz` for readiness (MongoDB + worker heartbeat).
 - Restart policy: automatic restart on failure. SIGTERM triggers a drain: in-flight job finishes, leases are released.
 - Put every variable above in Koyeb secrets, not in the repo.
+- Run **exactly one** instance per bot token. A second poller (old deploy still running, another
+  service with the same token, or a local `python main.py`) causes Telegram `409 Conflict` on
+  `getUpdates` and bot commands stop arriving. Scale/delete the duplicate; a set webhook for the
+  same token causes the same conflict.
 
 ## Large files (over 50 MB)
 
@@ -63,4 +86,5 @@ The user accepted these risks and chose to proceed. Pin and review them again be
 ## Status
 
 See the final report for what has been run live. Offline tests cover all logic paths; live Weibo, Telegram, MongoDB Atlas and Koyeb checks
-have not been run from the build sandbox (no network access to those hosts and no credentials).
+have not been run from the build sandbox (no network access to those hosts and no credentials — in particular no
+`WEIBO_COOKIE`, so live timeline behaviour could not be verified there; after deploying, confirm with `/status` in Telegram).

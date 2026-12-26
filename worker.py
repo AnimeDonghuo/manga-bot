@@ -149,6 +149,7 @@ class Deps:
     ffprobe: str = "ffprobe"
     download_dir: str = "/tmp/weibo-bot"
     poll_interval: int = 300
+    weibo_cookie: str = ""  # logged-in WEIBO_COOKIE (SUB=...); empty = guest-only (timelines fail ok=-100)
 
 
 class Worker:
@@ -163,19 +164,20 @@ class Worker:
     async def with_fallback(self, op: Callable[[str | None], Awaitable[Any]], label: str) -> Any:
         """Direct connection first; saved proxies only if direct access fails."""
         last: Exception | None = None
+        secrets = tuple(s for s in (self.d.weibo_cookie,) if s)
         for proxy in self.d.selector.candidates():
             try:
                 return await op(proxy)
             except Exception as exc:  # noqa: BLE001
                 last = exc
                 log.warning("%s failed via %s: %s", label, "direct" if proxy is None else "proxy",
-                            redact(exc, (proxy or "",)))
-        raise RuntimeError(f"{label} failed on all routes: {redact(last, ())}")
+                            redact(exc, (proxy or "", *secrets)))
+        raise RuntimeError(f"{label} failed on all routes: {redact(last, secrets)}")
 
     async def _http_list(self, uid: str, max_pages: int) -> list[weibo.Post]:
         async def op(proxy: str | None) -> list[weibo.Post]:
             async with httpx.AsyncClient(proxy=proxy, timeout=30, follow_redirects=True) as c:
-                return await weibo.list_posts(c, uid, max_pages=max_pages)
+                return await weibo.list_posts(c, uid, max_pages=max_pages, cookie=self.d.weibo_cookie or None)
         return await self.with_fallback(op, f"list posts {uid}")
 
     # ------------------------------------------------------------- feed polling
@@ -310,7 +312,8 @@ class Worker:
 
         async def op(proxy: str | None) -> bytes:
             async with httpx.AsyncClient(proxy=proxy, timeout=60, follow_redirects=True) as c:
-                r = await c.get(url, headers={"Referer": "https://weibo.com/"})
+                # sinaimg is a different host: send UA+Referer (hotlink checks), never the login cookie.
+                r = await c.get(url, headers={"Referer": "https://weibo.com/", "User-Agent": weibo.MOBILE_UA})
                 r.raise_for_status()
                 if len(r.content) > BOT_API_UPLOAD_LIMIT:
                     raise RuntimeError("image larger than Bot API limit")
@@ -326,7 +329,7 @@ class Worker:
         post_url = job["post_url"]
 
         async def op(proxy: str | None) -> dict[str, Any]:
-            return await weibo.extract_formats(post_url, proxy=proxy)
+            return await weibo.extract_formats(post_url, proxy=proxy, cookie=self.d.weibo_cookie or None)
 
         info = await self.with_fallback(op, "extract formats")
         plan = weibo.enumerate_renditions(info.get("formats") or [])
@@ -412,7 +415,8 @@ class Worker:
 
         async def op(proxy: str | None) -> str:
             return await weibo.download_rendition(job["post_url"], rendition, self.d.download_dir, name,
-                                                  proxy=proxy, ffmpeg=self.d.ffmpeg)
+                                                  proxy=proxy, ffmpeg=self.d.ffmpeg,
+                                                  cookie=self.d.weibo_cookie or None)
         path = await self.with_fallback(op, f"download {job['rendition_key']}")
         info = await media.verify_video(path, self.d.ffprobe, expected_height=rendition.height or None)
         await media.ensure_faststart(path, self.d.ffmpeg)

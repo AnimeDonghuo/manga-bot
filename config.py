@@ -36,6 +36,10 @@ class Settings:
     poll_interval: int = 300
     download_dir: str = "/tmp/weibo-bot"
     large_file_backend: str = "none"  # "none" (blocked/reported) or "mtproto" (after approval)
+    # Full logged-in browser Cookie header for weibo.com/m.weibo.cn (must contain SUB=...).
+    # Timeline listing rejects guest sessions with ok=-100, so this is effectively required
+    # to monitor any feed. Never commit it; set it as a host secret (see README).
+    weibo_cookie: str = field(default="", repr=False)
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     secrets: tuple[str, ...] = field(default=(), repr=False)
@@ -57,8 +61,13 @@ class Settings:
             raise ConfigError("LARGE_FILE_BACKEND must be 'none' or 'mtproto'")
         if backend == "mtproto" and not (api_id and api_hash):
             raise ConfigError("LARGE_FILE_BACKEND=mtproto requires TELEGRAM_API_ID and TELEGRAM_API_HASH")
+        weibo_cookie = (env.get("WEIBO_COOKIE") or "").strip()
+        if weibo_cookie and "SUB=" not in weibo_cookie.replace(" ", ""):
+            raise ConfigError(
+                "WEIBO_COOKIE must contain SUB=...; copy the full Cookie header from a logged-in "
+                "m.weibo.cn getIndex request (see README)")
         secrets = tuple(s for s in (env["TELEGRAM_BOT_TOKEN"], api_hash or "", env["MONGODB_URI"],
-                                    env.get("DASHBOARD_PASSWORD", "")) if s)
+                                    weibo_cookie, env.get("DASHBOARD_PASSWORD", "")) if s)
         return cls(
             bot_token=env["TELEGRAM_BOT_TOKEN"],
             channel_id=env["TELEGRAM_CHANNEL_ID"],
@@ -74,6 +83,7 @@ class Settings:
             poll_interval=int(env.get("POLL_INTERVAL_SECONDS", "300")),
             download_dir=env.get("DOWNLOAD_DIR", "/tmp/weibo-bot"),
             large_file_backend=backend,
+            weibo_cookie=weibo_cookie,
             ffmpeg=env.get("FFMPEG_PATH", "ffmpeg"),
             ffprobe=env.get("FFPROBE_PATH", "ffprobe"),
             secrets=secrets,
