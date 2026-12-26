@@ -74,8 +74,8 @@ def world(tmp_path):
     return deps
 
 
-def post(pid, text="raw 文本 \n\n  keep spacing  ", images=(), video=False):
-    return weibo.Post(post_id=pid, bid="b" + pid, uid="7453780346", created_at="now", text_raw=text,
+def post(pid, text="raw 文本 \n\n  keep spacing  ", images=(), video=False, created_at="now"):
+    return weibo.Post(post_id=pid, bid="b" + pid, uid="7453780346", created_at=created_at, text_raw=text,
                       image_urls=list(images), has_video=video)
 
 
@@ -344,3 +344,66 @@ def test_fit_photo_downscales_oversized_image(world, ffmpeg_bin, ffprobe_bin, tm
     assert width + height <= 10000 and max(width, height) <= 20 * min(width, height)
     # Already-fitting images pass through untouched.
     assert run(w._fit_photo(str(small))) == str(small)
+
+
+def _dated(pid, created_at, text="x"):
+    return post(pid, text=text, created_at=created_at)
+
+
+def _poll_batches(w, monkeypatch, batches):
+    async def fake_list(uid, max_pages):
+        return batches.pop(0)
+
+    monkeypatch.setattr(w, "_http_list", fake_list)
+
+
+def test_poll_pinned_post_first_does_not_break_latest_detection(world, monkeypatch):
+    # Baseline listing has the pinned (ancient) post first; the watermark must be
+    # the newest BY DATE (a=200), not the first-listed pinned post.
+    w = wk.Worker(world, "w1")
+    world.store.add_feed("7453780346", 1)
+    pinned = _dated("100", "Thu Jan 1 10:00:00 +0800 2026")
+    a = _dated("200", "Sun Dec 20 10:00:00 +0800 2026")
+    b = _dated("190", "Sat Dec 19 10:00:00 +0800 2026")
+    c = _dated("300", "Sat Dec 26 10:00:00 +0800 2026")
+    _poll_batches(w, monkeypatch, [[pinned, a, b], [pinned, c, a, b]])
+    assert run(w.poll_once())["new_posts"] == 0  # baseline: recorded, not sent
+    assert world.store.jobs.count_documents({}) == 0
+    feed = world.store.get_feed(1)
+    assert feed["last_post_id"] == "200" and "2026-12-20" in feed["latest_post_at"]
+    assert run(w.poll_once())["new_posts"] == 1  # only c is genuinely new
+    assert world.store.get_job("7453780346:300:text") is not None
+    assert world.store.jobs_for_post("7453780346", "100") == []  # pinned never uploaded
+
+
+def test_poll_newly_pinned_old_post_is_skipped(world, monkeypatch):
+    # The pinned post appears only AFTER baseline: unseen, but older than the
+    # watermark, so polling must record it without uploading it.
+    w = wk.Worker(world, "w1")
+    world.store.add_feed("7453780346", 1)
+    a = _dated("200", "Sun Dec 20 10:00:00 +0800 2026")
+    b = _dated("190", "Sat Dec 19 10:00:00 +0800 2026")
+    pinned = _dated("150", "Tue Dec 1 10:00:00 +0800 2026")
+    c = _dated("300", "Sat Dec 26 10:00:00 +0800 2026")
+    _poll_batches(w, monkeypatch, [[a, b], [pinned, a, b], [pinned, c, a, b]])
+    assert run(w.poll_once())["new_posts"] == 0
+    assert run(w.poll_once())["new_posts"] == 0  # pinned on top, but old -> skipped
+    assert world.store.get_post("7453780346", "150") is not None  # recorded as seen
+    assert world.store.jobs_for_post("7453780346", "150") == []
+    assert run(w.poll_once())["new_posts"] == 1  # c (newest by date) still detected
+    assert world.store.get_job("7453780346:300:text") is not None
+    assert world.store.jobs_for_post("7453780346", "150") == []
+
+
+def test_poll_same_second_new_post_detected_by_id(world, monkeypatch):
+    # A genuinely new post with the same timestamp as the watermark post must
+    # still be detected (id tie-break), not skipped as "not newer".
+    w = wk.Worker(world, "w1")
+    world.store.add_feed("7453780346", 1)
+    ts = "Sat Dec 26 10:00:00 +0800 2026"
+    a = _dated("100", ts)
+    b = _dated("101", ts)
+    _poll_batches(w, monkeypatch, [[a], [b, a]])
+    assert run(w.poll_once())["new_posts"] == 0
+    assert run(w.poll_once())["new_posts"] == 1
+    assert world.store.get_job("7453780346:101:text") is not None

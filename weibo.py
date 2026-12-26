@@ -148,12 +148,11 @@ def _date_label_from_ymd(year: int, month: int, day: int) -> str | None:
     return None
 
 
-def post_date_label(created_at: str | None) -> str | None:
-    """Human date label for a post, e.g. ``26 Dec 2026`` (normal style, as requested).
+def parse_post_datetime(created_at: str | None) -> datetime.datetime | None:
+    """Parse a post's ``created_at`` into an aware datetime (for date/time ordering).
 
-    Parses the API's ``created_at`` (``Sat Dec 26 12:31:00 +0800 2026``) plus ISO and
-    Chinese ``2026年12月26日`` fallbacks. Uses the date as shown by Weibo (its own
-    timezone), not a converted one. Returns None when unparseable.
+    Handles the API format (``Sat Dec 26 12:31:00 +0800 2026``) plus ISO and Chinese
+    fallbacks. Naive results are treated as UTC. Returns None when unparseable.
     """
     s = (created_at or "").strip()
     if not s:
@@ -161,16 +160,38 @@ def post_date_label(created_at: str | None) -> str | None:
     for fmt in ("%a %b %d %H:%M:%S %z %Y", "%a %b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
             dt = datetime.datetime.strptime(s, fmt)
-            return _date_label_from_ymd(dt.year, dt.month, dt.day)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.timezone.utc)
         except ValueError:
             continue
-    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?", s)
     if m:
-        return _date_label_from_ymd(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    m = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", s)
+        try:
+            return datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                                     int(m.group(4) or 0), int(m.group(5) or 0), int(m.group(6) or 0),
+                                     tzinfo=datetime.timezone.utc)
+        except ValueError:
+            return None
+    m = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?", s)
     if m:
-        return _date_label_from_ymd(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        try:
+            tz = datetime.timezone(datetime.timedelta(hours=8))
+            return datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                                     int(m.group(4) or 0), int(m.group(5) or 0), tzinfo=tz)
+        except ValueError:
+            return None
     return None
+
+
+def post_date_label(created_at: str | None) -> str | None:
+    """Human date label for a post, e.g. ``26 Dec 2026`` (normal style, as requested).
+
+    Uses the date as shown by Weibo (its own timezone), not a converted one.
+    Returns None when unparseable.
+    """
+    dt = parse_post_datetime(created_at)
+    if dt is None:
+        return None
+    return _date_label_from_ymd(dt.year, dt.month, dt.day)
 
 
 def _pic_urls(mblog: dict[str, Any]) -> list[str]:

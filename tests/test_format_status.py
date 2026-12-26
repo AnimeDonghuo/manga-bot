@@ -465,3 +465,15 @@ async def test_about_shows_mtproto_state(bot_env, backend, needle):
     assert needle in out
     if backend == "none":
         assert "TELEGRAM_API_ID/HASH" in out
+
+
+def test_parse_post_datetime_values():
+    dt = weibo.parse_post_datetime("Sat Dec 26 12:31:00 +0800 2026")
+    assert dt is not None and (dt.year, dt.month, dt.day, dt.hour) == (2026, 12, 26, 12)
+    assert dt.utcoffset().total_seconds() == 8 * 3600
+    assert weibo.parse_post_datetime("2026-12-26") is not None
+    assert weibo.parse_post_datetime("2026年12月26日 12:31") is not None
+    assert weibo.parse_post_datetime("garbage") is None
+    assert weibo.parse_post_datetime("") is None
+    # Ordering across the +0800 offset: 12:31 +0800 == 04:31 UTC < 05:00 UTC.
+    assert dt < weibo.parse_post_datetime("2026-12-26 05:00:00")

@@ -28,6 +28,13 @@ Optional: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (needed for MTProto large-file 
 `DASHBOARD_PASSWORD` (enables the dashboard; user is `owner`), `LARGE_FILE_BACKEND` (`none` by default),
 `POLL_INTERVAL_SECONDS` (default 300), `DOWNLOAD_DIR`, `FFMPEG_PATH`, `FFPROBE_PATH`.
 
+Polling decides "new post" by **date/time first, list position never**: each feed keeps a watermark
+(the newest post datetime + id ever seen). The API lists a pinned post first regardless of age, so
+position is untrustworthy — an unseen post is uploaded only if its date/time (id as tie-breaker for
+same-second posts) is newer than the watermark. A post that appears only because it got pinned is
+recorded as seen but **not** uploaded; genuinely new posts are still detected even when a pinned post
+sits above them. The first successful check of a feed is a baseline (recorded, not sent).
+
 ## Guest access vs. logged-in cookie (which do you need?)
 
 The current Weibo **visitor tier** (`genvisitor2` guest session, no account) serves the **latest

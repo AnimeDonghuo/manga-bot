@@ -64,7 +64,8 @@ class Store:
         if existing:
             return existing, False
         doc = {"uid": uid, "feed_id": self._next_feed_id(), "added_by": added_by,
-               "created_at": utcnow(), "enabled": True, "last_post_id": None, "last_checked_at": None}
+               "created_at": utcnow(), "enabled": True, "last_post_id": None, "last_checked_at": None,
+               "latest_post_at": None}
         try:
             self.feeds.insert_one(doc)
         except DuplicateKeyError:

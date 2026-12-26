@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Protocol
 
 import httpx
@@ -210,7 +211,8 @@ class Worker:
 
     # ------------------------------------------------------------- feed polling
     async def poll_once(self) -> dict[str, int]:
-        """Check every enabled feed. First check of a feed is a baseline: existing posts are recorded, not sent."""
+        """Check every enabled feed. First check is a baseline (recorded, not sent);
+        later checks upload only unseen posts newer than the date/time watermark."""
         summary = {"feeds": 0, "new_posts": 0, "errors": 0}
         for feed in self.d.store.list_feeds():
             if not feed.get("enabled", True):
@@ -224,20 +226,66 @@ class Worker:
                 log.error("poll %s failed: %s", uid, redact(exc))
                 self.d.store.update_feed(uid, last_error=redact(exc)[:300], last_checked_at=st.utcnow())
                 continue
+            # Newness is decided by post DATE/TIME, not list position: the API puts a
+            # pinned post first regardless of age, so position cannot be trusted.
+            # The feed keeps a watermark (latest_post_at + last_post_id = the newest post
+            # by (datetime, id) ever seen); an unseen post is "new" only when it is newer
+            # than that watermark. Unseen-but-older posts (e.g. newly pinned) are recorded
+            # as seen but never uploaded by polling. Unparseable dates fall back to the
+            # plain unknown-ID rule.
             baseline = feed.get("last_post_id") is None
-            newest = None
-            for post in posts:  # newest first
+            watermark = self._watermark_key(feed)
+            listed_max: tuple[datetime, int, str] | None = None
+            first_id: str | None = None
+            for post in posts:
                 is_new = self.d.store.save_post(post)
-                if newest is None:
-                    newest = post.post_id
+                if first_id is None:
+                    first_id = post.post_id
+                key = self._post_sort_key(post)
+                if key is not None and (listed_max is None or key > listed_max):
+                    listed_max = key
                 if is_new and not baseline:
-                    self.enqueue_post(post)
-                    summary["new_posts"] += 1
+                    if key is None or watermark is None or key > watermark:
+                        self.enqueue_post(post)
+                        summary["new_posts"] += 1
+                    else:
+                        log.info("poll %s: unseen post %s (%s) is older than the latest seen - "
+                                 "skipping upload (pinned old post?)", uid, post.post_id, post.created_at)
             update: dict[str, Any] = {"last_checked_at": st.utcnow(), "last_error": None}
-            if newest:
-                update["last_post_id"] = newest
+            if listed_max is not None and (watermark is None or listed_max > watermark):
+                update["latest_post_at"] = listed_max[0].isoformat()
+                update["last_post_id"] = listed_max[2]
+            elif feed.get("last_post_id") is None and first_id:
+                # No parseable dates in this listing: legacy behaviour (first-listed +
+                # unknown-ID rule) so the baseline flag still gets set.
+                update["last_post_id"] = first_id
             self.d.store.update_feed(uid, **update)
         return summary
+
+    @staticmethod
+    def _post_sort_key(post: weibo.Post) -> tuple[datetime, int, str] | None:
+        """Newest-first key: (post datetime, len(id), id). Numeric Weibo ids order
+        correctly by (length, lex); same-second posts order by id. None if the
+        post's created_at cannot be parsed."""
+        dt = weibo.parse_post_datetime(post.created_at)
+        if dt is None:
+            return None
+        return (dt, len(post.post_id), post.post_id)
+
+    @staticmethod
+    def _watermark_key(feed: dict[str, Any]) -> tuple[datetime, int, str] | None:
+        """The feed's stored latest-seen key (latest_post_at ISO + last_post_id), or None."""
+        raw = feed.get("latest_post_at")
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(raw))
+        except (TypeError, ValueError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        pid = str(feed.get("last_post_id") or "")
+        return (dt, len(pid), pid)
 
     def enqueue_post(self, post: weibo.Post) -> None:
         if post.text_raw.strip():
