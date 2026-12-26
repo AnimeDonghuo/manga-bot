@@ -787,3 +787,67 @@ async def test_tra_probe_falls_back_to_saved_proxy(monkeypatch, bot_env):
     assert calls == [None, "socks5://10.0.0.9:1080"]
     assert "via proxy" in out and "10.0.0.9" in out and "Hello, world!" in out
     assert store.get_setting("translate_to") == "en"
+
+
+# --------------------------------------------------------------- /rss pagination
+
+def _seed_many_feeds(store, n=12):
+    from datetime import datetime
+    for i in range(1, n + 1):
+        store.add_feed(str(1000 + i), 1)
+        store.update_feed(str(1000 + i), screen_name=f"Channel {i}",
+                          last_post_id=str(5000 + i),
+                          last_checked_at=datetime(2026, 12, 26, 9, 12, 24, 918000))
+    store.update_feed("1002", last_error="Weibo timeline API returned ok=0: visitor required")
+
+
+def _rss_datas(out):
+    markup = getattr(out, "markup", None)
+    assert markup
+    return [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+
+
+@pytest.mark.asyncio
+async def test_rss_first_page_is_tidy_and_paged(bot_env):
+    router, store = bot_env
+    _seed_many_feeds(store)
+    out = await router.handle_message(msg("/rss"))
+    text = str(out)
+    assert "RSS feeds (12)" in text and "Page 1 of 3" in text and "showing 1-5" in text
+    assert "#1" in text and "#5" in text and "#6" not in text  # page 1 only, no overflow
+    assert "checked: 26 Dec 2026, 09:12" in text and "918000" not in text  # no raw microseconds
+    assert "error: Weibo timeline API returned ok=0" in text
+    datas = _rss_datas(out)
+    assert "rss:2" in datas and "rss:0" not in datas and "rss:1" in datas  # Next + counter, no Prev
+
+
+@pytest.mark.asyncio
+async def test_rss_page_arg_and_next_button_callback(bot_env):
+    _router, store = bot_env
+    _seed_many_feeds(store)
+    router = _router
+    out3 = await router.handle_message(msg("/rss 3"))
+    assert "#11" in str(out3) and "#12" in str(out3) and "Page 3 of 3" in str(out3)
+    datas3 = _rss_datas(out3)
+    assert "rss:2" in datas3 and "rss:4" not in datas3  # Prev present, no Next past the end
+
+    clamped = await router.handle_message(msg("/rss 99"))
+    assert "Page 3 of 3" in str(clamped)  # out-of-range page clamps to the last page
+
+    tg = FakeCallbackTg()
+    cb = _cb_router(store, tg, FakeSupervisor())
+    await cb.handle_callback_query(_query("rss:2"))
+    text = tg.edits[0][2]
+    assert "Page 2 of 3" in text and "#6" in text and "#10" in text and "#11" not in text
+    datas = [b["callback_data"] for row in tg.edits[0][3]["inline_keyboard"] for b in row]
+    assert datas == ["rss:1", "rss:2", "rss:3"]  # Prev, counter, Next
+
+
+@pytest.mark.asyncio
+async def test_rss_single_page_has_no_buttons(bot_env):
+    router, store = bot_env
+    store.add_feed("7453780346", 1)
+    store.update_feed("7453780346", screen_name="Perfect World Animation")
+    out = await router.handle_message(msg("/rss"))
+    assert "Page 1 of 1" in str(out)
+    assert not getattr(out, "markup", None)  # plain text, no pointless buttons

@@ -8,6 +8,7 @@ import re
 import shutil
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 _PROCESS_STARTED = time.monotonic()
 from typing import Any, Awaitable, Callable, Protocol
@@ -22,12 +23,13 @@ APP_VERSION = "1.0.0"
 MAX_FEEDS = 100
 MAX_ADD_PER_CALL = 20
 REPLY_LIMIT = 3800
+RSS_PAGE_SIZE = 5  # feeds per /rss page, so one Telegram message stays tidy
 
 HELP_TEXT = """Commands (owner only):
 /start - welcome and quick status
 /help - this help
 /ping - liveness check
-/rss - list feeds with numeric IDs
+/rss [page] - list feeds (paged; Prev/Next buttons when there are several pages)
 /addrss <uid-or-url> [more] - add Weibo feeds
 /remrss <id> [more] - remove feeds by numeric ID
 /about - version and owner information
@@ -87,6 +89,32 @@ def _tra_markup(current: str) -> dict[str, Any]:
     rows.append([{"text": ("✅ " if not current else "") + "🚫 Off (original language)",
                   "callback_data": "tra:off"}])
     return {"inline_keyboard": rows}
+
+
+def _rss_markup(page: int, total_pages: int) -> dict[str, Any] | None:
+    """Prev / page-count / Next inline buttons for one /rss page (1-based pages)."""
+    if total_pages <= 1:
+        return None
+    row: list[dict[str, str]] = []
+    if page > 1:
+        row.append({"text": "‹ Prev", "callback_data": f"rss:{page - 1}"})
+    row.append({"text": f"{page} / {total_pages}", "callback_data": f"rss:{page}"})
+    if page < total_pages:
+        row.append({"text": "Next ›", "callback_data": f"rss:{page + 1}"})
+    return {"inline_keyboard": [row]}
+
+
+def _fmt_checked(value: Any) -> str:
+    """Human-friendly checked-at label ('26 Dec 2026, 09:12') — no raw microseconds."""
+    if value in (None, ""):
+        return "never"
+    if isinstance(value, datetime):
+        return value.strftime("%d %b %Y, %H:%M")
+    text = str(value)
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).strftime("%d %b %Y, %H:%M")
+    except ValueError:
+        return text.split(".")[0].replace("T", " ")[:16]
 
 
 class Supervisor(Protocol):
@@ -156,28 +184,48 @@ class CommandRouter:
     async def cmd_ping(self, _m: dict[str, Any], _a: list[str]) -> str:
         return "pong"
 
-    async def cmd_rss(self, _m: dict[str, Any], _a: list[str]) -> str:
+    async def cmd_rss(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:
         feeds = self.ctx.store.list_feeds()
         if not feeds:
             return "No feeds configured. Use /addrss <uid-or-url>."
+        page = 1
+        if args:
+            try:
+                page = int(args[0])
+            except ValueError:
+                return "Usage: /rss [page]"
+        return await self._render_rss(feeds, page)
+
+    async def _render_rss(self, feeds: list[dict[str, Any]], page: int = 1) -> RichReply | str:
+        """One tidy page of feeds (RSS_PAGE_SIZE per message) with Prev/Next buttons."""
+        total = len(feeds)
+        total_pages = (total + RSS_PAGE_SIZE - 1) // RSS_PAGE_SIZE
+        page = max(1, min(page, total_pages))
+        start = (page - 1) * RSS_PAGE_SIZE
+        chunk = feeds[start:start + RSS_PAGE_SIZE]
         try:
             lang = self.ctx.store.get_setting("translate_to", "")
         except Exception:  # noqa: BLE001
             lang = ""
-        lines = []
-        for f in feeds:
+        lines = [f"📡 RSS feeds ({total})",
+                 f"Page {page} of {total_pages} · showing {start + 1}-{start + len(chunk)}"]
+        blocks = []
+        for f in chunk:
             name = str(f.get("screen_name") or "")
             if name and lang:
                 try:
                     name, _route = await self._translate_via_routes(name, lang, timeout=12)
                 except Exception:  # noqa: BLE001 - fall back to the original name
                     pass
-            label = f"{name} ({f['uid']})" if name else f"uid {f['uid']}"
-            line = f"#{f['feed_id']}  {label}  last post {f.get('last_post_id') or '-'}  checked {f.get('last_checked_at') or 'never'}"
+            title = f"#{f['feed_id']}  {name} ({f['uid']})" if name else f"#{f['feed_id']}  UID {f['uid']}"
+            block = [title,
+                     f"    last post: {f.get('last_post_id') or '-'} · checked: {_fmt_checked(f.get('last_checked_at'))}"]
             if f.get("last_error"):
-                line += f"\n    error: {f['last_error']}"
-            lines.append(line)
-        return "\n".join(lines)
+                block.append(f"    ⚠️ error: {str(f['last_error'])[:160]}")
+            blocks.append("\n".join(block))
+        text = "\n".join(lines) + "\n\n" + "\n\n".join(blocks)
+        markup = _rss_markup(page, total_pages)
+        return RichReply(text, markup=markup) if markup else text
 
     async def cmd_addrss(self, _m: dict[str, Any], args: list[str]) -> str:
         if not args:
@@ -249,6 +297,18 @@ class CommandRouter:
                     await tg.edit_message_text(chat_id, int(message_id), text,
                                                reply_markup=_status_markup())
                 toast = "Updated ✅"
+            elif data.startswith("rss:"):
+                try:
+                    page = int(data[4:])
+                except ValueError:
+                    raise ValueError("bad rss page")
+                feeds = self.ctx.store.list_feeds()
+                rendered = await self._render_rss(feeds, page)
+                markup = getattr(rendered, "markup", None)
+                if tg is not None and chat_id is not None and message_id is not None:
+                    await tg.edit_message_text(chat_id, int(message_id), str(rendered),
+                                               reply_markup=markup if markup is not None else {"inline_keyboard": []})
+                toast = "📡 Feeds"
             elif data.startswith("tra:"):
                 code = data[4:]
                 if code == "off":
