@@ -1,0 +1,6 @@
+# Pinned runtime dependencies (sandbox-verified versions).
+yt-dlp==2026.12.12
+aiohttp==3.14.5
+pymongo==4.20.3
+httpx[socks]==0.29.0
+socksio==1.0.0

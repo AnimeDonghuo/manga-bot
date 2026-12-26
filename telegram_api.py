@@ -1,0 +1,140 @@
+"""Minimal Telegram Bot API client (aiohttp) with FloodWait/retry handling and token redaction."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from typing import Any
+
+import aiohttp
+
+from config import BOT_API_UPLOAD_LIMIT
+from redact import redact
+
+log = logging.getLogger("telegram")
+
+MAX_RETRIES = 6
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, message: str, code: int | None = None, permanent: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.permanent = permanent
+
+
+class FileTooLargeForBotApi(TelegramError):
+    pass
+
+
+class TelegramClient:
+    def __init__(self, token: str, api_base: str = "https://api.telegram.org", session: aiohttp.ClientSession | None = None):
+        self._token = token
+        self._base = f"{api_base.rstrip('/')}/bot{token}"
+        self._session = session
+        self._own_session = session is None
+
+    async def __aenter__(self) -> "TelegramClient":
+        if self._session is None:
+            timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=120)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        if self._own_session and self._session is not None:
+            await self._session.close()
+
+    def _safe(self, text: object) -> str:
+        return redact(text, (self._token,))
+
+    async def _call(self, method: str, data: dict[str, Any] | None = None, files: dict[str, tuple[str, bytes, str]] | None = None,
+                    timeout: float | None = None) -> Any:
+        assert self._session is not None, "use `async with TelegramClient(...)`"
+        url = f"{self._base}/{method}"
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                if files:
+                    form = aiohttp.FormData()
+                    for k, v in (data or {}).items():
+                        if v is not None:
+                            form.add_field(k, str(v).lower() if isinstance(v, bool) else str(v))
+                    for name, (filename, blob, ctype) in files.items():
+                        form.add_field(name, blob, filename=filename, content_type=ctype)
+                    resp = await self._session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=timeout))
+                else:
+                    resp = await self._session.post(url, json=data or {}, timeout=aiohttp.ClientTimeout(total=timeout or 60))
+                async with resp:
+                    raw = await resp.text()
+                    status = resp.status
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt >= MAX_RETRIES:
+                    raise TelegramError(f"{method}: network error after {attempt} attempts: {self._safe(exc)}") from None
+                await asyncio.sleep(min(60, 2 ** attempt))
+                continue
+            try:
+                body = json.loads(raw)
+            except json.JSONDecodeError:
+                body = {"ok": False, "description": raw[:200]}
+            if body.get("ok"):
+                return body.get("result")
+            desc = self._safe(body.get("description", "unknown error"))
+            if status == 429 or (body.get("parameters") or {}).get("retry_after"):
+                wait = int((body.get("parameters") or {}).get("retry_after", 5))
+                log.warning("FloodWait on %s: sleeping %ss", method, wait)
+                if attempt >= MAX_RETRIES * 4:
+                    raise TelegramError(f"{method}: rate limited too long", code=429)
+                await asyncio.sleep(wait + 1)
+                continue
+            if status >= 500 and attempt < MAX_RETRIES:
+                await asyncio.sleep(min(60, 2 ** attempt))
+                continue
+            raise TelegramError(f"{method} failed ({status}): {desc}", code=status,
+                                permanent=400 <= status < 500 and status != 429)
+
+    async def get_me(self) -> dict[str, Any]:
+        return await self._call("getMe")
+
+    async def get_updates(self, offset: int, timeout: int = 25) -> list[dict[str, Any]]:
+        return await self._call("getUpdates", {"offset": offset, "timeout": timeout,
+                                               "allowed_updates": ["message"]}, timeout=timeout + 15)
+
+    async def send_text(self, chat_id: str | int, text: str) -> dict[str, Any]:
+        # No parse_mode: text is sent exactly as Weibo provided it.
+        return await self._call("sendMessage", {"chat_id": chat_id, "text": text,
+                                                "disable_web_page_preview": True})
+
+    async def send_texts(self, chat_id: str | int, chunks: list[str]) -> list[int]:
+        ids = []
+        for chunk in chunks:
+            msg = await self.send_text(chat_id, chunk)
+            ids.append(int(msg["message_id"]))
+        return ids
+
+    async def _file_part(self, path: str) -> tuple[str, bytes, str]:
+        size = os.path.getsize(path)
+        if size > BOT_API_UPLOAD_LIMIT:
+            raise FileTooLargeForBotApi(f"file is {size} bytes; Bot API limit is {BOT_API_UPLOAD_LIMIT}", permanent=True)
+        with open(path, "rb") as fh:
+            blob = fh.read()
+        ctype = "video/mp4" if path.endswith(".mp4") else "image/jpeg" if path.lower().endswith((".jpg", ".jpeg")) else "application/octet-stream"
+        return os.path.basename(path), blob, ctype
+
+    async def send_photo(self, chat_id: str | int, path: str, caption: str | None = None) -> dict[str, Any]:
+        part = await self._file_part(path)
+        return await self._call("sendPhoto", {"chat_id": chat_id, "caption": caption}, files={"photo": part}, timeout=600)
+
+    async def send_video(self, chat_id: str | int, path: str, *, duration: int, width: int, height: int,
+                         caption: str | None = None, thumb_path: str | None = None) -> dict[str, Any]:
+        files = {"video": await self._file_part(path)}
+        if thumb_path:
+            files["thumbnail"] = await self._file_part(thumb_path)
+        data = {"chat_id": chat_id, "caption": caption, "duration": duration, "width": width, "height": height,
+                "supports_streaming": True}
+        return await self._call("sendVideo", data, files=files, timeout=1800)
+
+    async def send_document(self, chat_id: str | int, path: str, caption: str | None = None) -> dict[str, Any]:
+        part = await self._file_part(path)
+        return await self._call("sendDocument", {"chat_id": chat_id, "caption": caption}, files={"document": part}, timeout=1800)

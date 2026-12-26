@@ -1,0 +1,9 @@
+.git
+.venv
+.env
+proxies.txt
+proxy_pool.json
+downloads
+tests
+__pycache__
+*.session

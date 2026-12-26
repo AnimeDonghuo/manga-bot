@@ -1,0 +1,278 @@
+import asyncio
+import os
+import shutil
+
+import mongomock
+import pytest
+
+import store as st
+import weibo
+import worker as wk
+from proxy_pool import ProxySelector
+from store import Store
+from conftest import needs_ffmpeg
+from telegram_api import FileTooLargeForBotApi
+from test_media import make_video  # noqa: F401  (helper reuse)
+
+
+class FakeTg:
+    def __init__(self):
+        self.texts = []
+        self.photos = []
+        self.docs = []
+        self._mid = 100
+
+    def _next(self):
+        self._mid += 1
+        return self._mid
+
+    async def send_texts(self, chat, chunks):
+        ids = []
+        for c in chunks:
+            self.texts.append(c)
+            ids.append(self._next())
+        return ids
+
+    async def send_photo(self, chat, path, caption=None):
+        self.photos.append(path)
+        return {"message_id": self._next()}
+
+    async def send_document(self, chat, path, caption=None):
+        self.docs.append(path)
+        return {"message_id": self._next()}
+
+
+class FakeUploader:
+    def __init__(self, limit=None):
+        self.sent = []
+        self.max_bytes = limit
+
+    async def send_video(self, chat, path, *, duration, width, height, caption, thumb):
+        size = os.path.getsize(path)
+        if self.max_bytes is not None and size > self.max_bytes:
+            raise FileTooLargeForBotApi(f"file is {size} bytes", permanent=True)
+        thumb_magic = open(thumb, "rb").read(3) if thumb else b""
+        self.sent.append({"path": path, "duration": duration, "width": width, "height": height,
+                          "caption": caption, "thumb": thumb, "size": size, "thumb_magic": thumb_magic,
+                          "thumb_size": os.path.getsize(thumb) if thumb else 0})
+        return wk.UploadResult(message_id=len(self.sent) + 500, file_id=f"file{len(self.sent)}")
+
+
+@pytest.fixture
+def world(tmp_path):
+    store = Store(mongomock.MongoClient()["pipe"])
+    store.ensure_indexes()
+    tg = FakeTg()
+    uploader = FakeUploader()
+    blobs = wk.MemoryBlobStore()
+    deps = wk.Deps(store=store, blobs=blobs, tg=tg, uploader=uploader, selector=ProxySelector(str(tmp_path / "none.json")),
+                   channel_id="-100777", download_dir=str(tmp_path / "dl"), ffmpeg="ffmpeg", ffprobe="ffprobe")
+    return deps
+
+
+def post(pid, text="raw 文本 \n\n  keep spacing  ", images=(), video=False):
+    return weibo.Post(post_id=pid, bid="b" + pid, uid="7453780346", created_at="now", text_raw=text,
+                      image_urls=list(images), has_video=video)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_baseline_then_new_posts_detected_with_exact_text(world, monkeypatch):
+    w = wk.Worker(world, "w1")
+    world.store.add_feed("7453780346", 1)
+    batches = [[post("3", "old")], [post("4", "  new text\n\nexact  "), post("3", "old")]]
+
+    async def fake_list(uid, max_pages):
+        return batches.pop(0)
+    monkeypatch.setattr(w, "_http_list", fake_list)
+    assert run(w.poll_once())["new_posts"] == 0          # baseline: history is recorded, not sent
+    assert world.store.jobs.count_documents({}) == 0
+    assert run(w.poll_once())["new_posts"] == 1
+    job = world.store.get_job("7453780346:4:text")
+    assert job is not None and job["status"] == st.QUEUED
+    assert world.store.get_post("7453780346", "4")["text_raw"] == "  new text\n\nexact  "
+    while run(w.run_once()):
+        pass
+    assert world.tg.texts == ["  new text\n\nexact  "]
+
+
+def test_long_text_split_into_exact_messages(world):
+    w = wk.Worker(world, "w1")
+    text = ("段落。" * 1000) + "\n" + ("x" * 9000)
+    world.store.save_post(post("9", text))
+    world.store.enqueue("7453780346", "9", "text", {})
+    assert run(w.run_once())
+    assert len(world.tg.texts) >= 3
+    assert "".join(world.tg.texts) == text
+    assert world.store.get_job("7453780346:9:text")["status"] == st.DONE
+
+
+def test_images_and_text_only_upload(world, monkeypatch, tmp_path):
+    w = wk.Worker(world, "w1")
+    urls = ["https://wx1.sinaimg.cn/large/a.jpg", "https://wx2.sinaimg.cn/large/b.png"]
+    world.store.save_post(post("5", "photo caption-free", images=urls))
+    world.store.enqueue("7453780346", "5", "text", {})
+    world.store.enqueue("7453780346", "5", "images", {"image_urls": urls, "sent_images": 0, "post_url": "x"})
+    world.store.save_post(post("6", "text only"))
+    world.store.enqueue("7453780346", "6", "text", {})
+
+    async def fake_download(self, url, job):
+        p = tmp_path / ("img" + os.path.splitext(url)[1])
+        p.write_bytes(b"\xff\xd8\xff" + b"0" * 100)
+        return str(p)
+    monkeypatch.setattr(wk.Worker, "_download_image", fake_download)
+    while run(w.run_once()):
+        pass
+    assert len(world.tg.photos) == 2
+    assert world.store.get_job("7453780346:5:images")["status"] == st.DONE
+    assert world.store.get_job("7453780346:6:text")["status"] == st.DONE
+    assert world.tg.texts == ["photo caption-free", "text only"]
+
+
+def test_image_resume_does_not_resend_sent_images(world, monkeypatch, tmp_path):
+    w = wk.Worker(world, "w1")
+    urls = ["https://wx1.sinaimg.cn/a.jpg", "https://wx1.sinaimg.cn/b.jpg"]
+    world.store.enqueue("7453780346", "5", "images", {"image_urls": urls, "sent_images": 1, "post_url": "x", "tg_message_ids": [1]})
+    calls = []
+
+    async def fake_download(self, url, job):
+        calls.append(url)
+        p = tmp_path / "x.jpg"
+        p.write_bytes(b"\xff\xd8\xff")
+        return str(p)
+    monkeypatch.setattr(wk.Worker, "_download_image", fake_download)
+    run(w.run_once())
+    assert calls == [urls[1]]
+    assert world.store.get_job("7453780346:5:images")["status"] == st.DONE
+
+
+@needs_ffmpeg
+def _fake_video_world(world, ffmpeg_bin, tmp_path, monkeypatch, formats_height=720):
+    src = make_video(ffmpeg_bin, str(tmp_path / "source.mp4"), height=formats_height, width=formats_height * 16 // 9, seconds=3)
+    downloads = []
+
+    async def fake_extract(url, proxy=None):
+        return {"formats": [
+            {"format_id": f"mp4_{formats_height}p", "height": formats_height, "width": formats_height * 16 // 9,
+             "fps": 30, "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "ext": "mp4", "tbr": 1000},
+            {"format_id": "subs", "ext": "vtt", "vcodec": "none", "acodec": "none"},
+        ]}
+
+    async def fake_download(url, rendition, download_dir, name, proxy=None, ffmpeg="ffmpeg", progress=None):
+        downloads.append(rendition.format_id)
+        dest = os.path.join(download_dir, name + ".mp4")
+        shutil.copy(src, dest)
+        return dest
+    monkeypatch.setattr(weibo, "extract_formats", fake_extract)
+    monkeypatch.setattr(weibo, "download_rendition", fake_download)
+    return downloads
+
+
+@needs_ffmpeg
+def test_video_pipeline_verified_metadata_thumbnail_and_upload(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    world.uploader = FakeUploader()
+    downloads = _fake_video_world(world, ffmpeg_bin, tmp_path, monkeypatch)
+    w = wk.Worker(world, "w1")
+    world.store.save_post(post("5379987788267776", "video text", video=True))
+    world.store.enqueue("7453780346", "5379987788267776", "resolve", {"post_url": "https://weibo.com/7453780346/Pxyz"})
+    while run(w.run_once()):
+        pass
+    jobs = world.store.jobs_by_post_id("5379987788267776")
+    video = next(j for j in jobs if j["kind"].startswith("video:") and j["status"] == st.DONE)
+    assert downloads == ["mp4_720p"]
+    sent = world.uploader.sent[0]
+    assert sent["width"] == 1280 and sent["height"] == 720 and sent["duration"] == 3
+    assert "720p" in video["label"] and "mp4_720p" in video["label"]
+    assert sent["thumb_magic"] == b"\xff\xd8\xff" and 0 < sent["thumb_size"] <= 200 * 1024
+    assert video["sha256"] and video["size_bytes"] == sent["size"]
+    assert video["faststart"] is True
+    assert video["tg_message_id"] and video["tg_file_id"]
+    # durable copy removed after confirmed upload; no leftover media in download dir
+    assert world.blobs.blobs == {}
+    assert not [f for f in os.listdir(world.download_dir) if f.endswith(".mp4")]
+
+
+@needs_ffmpeg
+def test_large_file_is_blocked_not_skipped_then_resumes_without_redownload(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    world.uploader = FakeUploader(limit=1000)  # simulate: file exceeds the bot-only limit
+    downloads = _fake_video_world(world, ffmpeg_bin, tmp_path, monkeypatch)
+    w = wk.Worker(world, "w1")
+    world.store.save_post(post("77", "big", video=True))
+    world.store.enqueue("7453780346", "77", "resolve", {"post_url": "https://weibo.com/7453780346/Pbig"})
+    while run(w.run_once()):
+        pass
+    blocked = [j for j in world.store.jobs_by_post_id("77") if j["status"] == st.BLOCKED and j["kind"].startswith("video:")]
+    assert len(blocked) == 1 and "exceeds" in blocked[0]["error"]
+    assert blocked[0]["storage_key"] in world.blobs.blobs      # durable copy kept, nothing lost
+    assert world.uploader.sent == []
+
+    # Owner enables a larger path (simulated by raising the limit) and redoes: resume from storage.
+    world.uploader.max_bytes = None  # owner enabled a large-file path
+    world.store.requeue_for_redo("7453780346", force=False)
+    while run(w.run_once()):
+        pass
+    assert downloads == ["mp4_720p"]          # no re-download
+    assert len(world.uploader.sent) == 1      # exactly one upload
+    done = world.store.get_job(blocked[0]["_id"])
+    assert done["status"] == st.DONE
+
+
+@needs_ffmpeg
+def test_restart_mid_job_resumes_once_and_done_is_never_repeated(world, ffmpeg_bin, ffprobe_bin, monkeypatch, tmp_path):
+    world.ffmpeg, world.ffprobe = ffmpeg_bin, ffprobe_bin
+    world.uploader = FakeUploader()
+    downloads = _fake_video_world(world, ffmpeg_bin, tmp_path, monkeypatch)
+    old = wk.Worker(world, "old")
+    world.store.save_post(post("88", "t", video=True))
+    world.store.enqueue("7453780346", "88", "resolve", {"post_url": "https://weibo.com/7453780346/Pz"})
+    run(old.run_once())  # resolve creates rendition jobs
+    # Simulate: old worker claimed the video job and then the process restarted before upload.
+    job = world.store.claim_job("old")
+    assert job["kind"].startswith("video:")
+    assert world.store.release_owner("old") == 1
+    new = wk.Worker(world, "new")
+    while run(new.run_once()):
+        pass
+    while run(new.run_once()):
+        pass
+    assert len(world.uploader.sent) == 1
+    assert downloads == ["mp4_720p"]
+    assert world.store.get_job(job["_id"])["status"] == st.DONE
+    # A second restart must not upload again.
+    again = wk.Worker(world, "again")
+    assert run(again.run_once()) is False
+    assert len(world.uploader.sent) == 1
+
+
+def test_permanent_telegram_error_blocks_instead_of_retrying_forever(world):
+    from telegram_api import TelegramError
+
+    class BadTg(FakeTg):
+        async def send_texts(self, chat, chunks):
+            raise TelegramError("sendMessage failed (400): chat not found", code=400, permanent=True)
+
+    world.tg = BadTg()
+    w = wk.Worker(world, "w")
+    world.store.save_post(post("1", "hi"))
+    world.store.enqueue("7453780346", "1", "text", {})
+    run(w.run_once())
+    job = world.store.get_job("7453780346:1:text")
+    assert job["status"] == st.BLOCKED and "chat not found" in job["error"]
+
+
+def test_transient_failure_retries_with_backoff(world):
+    class FlakyTg(FakeTg):
+        async def send_texts(self, chat, chunks):
+            raise RuntimeError("temporary network glitch")
+
+    world.tg = FlakyTg()
+    w = wk.Worker(world, "w")
+    world.store.save_post(post("1", "hi"))
+    world.store.enqueue("7453780346", "1", "text", {})
+    run(w.run_once())
+    job = world.store.get_job("7453780346:1:text")
+    assert job["status"] == st.FAILED and job["next_attempt_at"] > st.utcnow()

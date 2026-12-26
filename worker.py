@@ -1,0 +1,428 @@
+"""Pipeline: feed polling, job enqueueing and resumable processing of text, images and video renditions."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import tempfile
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Protocol
+
+import httpx
+
+import media
+import store as st
+import weibo
+from config import BOT_API_UPLOAD_LIMIT
+from redact import redact
+from telegram_api import FileTooLargeForBotApi, TelegramClient, TelegramError
+from proxy_pool import ProxySelector
+
+log = logging.getLogger("worker")
+IMAGE_PHOTO_LIMIT = 10 * 1024 * 1024  # Bot API sendPhoto limit; larger images go as documents
+
+
+class LargeFileBackendUnavailable(RuntimeError):
+    """Raised when a file exceeds the Bot API limit and no approved large-file backend is configured."""
+
+
+class BlobStore(Protocol):
+    async def put(self, path: str, name: str) -> str: ...
+    async def get(self, key: str, dest: str) -> str: ...
+    async def delete(self, key: str) -> None: ...
+
+
+class GridFSBlobStore:
+    """Durable media storage in MongoDB GridFS (survives Koyeb's ephemeral disk)."""
+
+    def __init__(self, db: Any):
+        import gridfs
+        self._fs = gridfs.GridFS(db)
+
+    async def put(self, path: str, name: str) -> str:
+        def _run() -> str:
+            with open(path, "rb") as fh:
+                return str(self._fs.put(fh, filename=name))
+        return await asyncio.to_thread(_run)
+
+    async def get(self, key: str, dest: str) -> str:
+        from bson import ObjectId
+
+        def _run() -> str:
+            with self._fs.get(ObjectId(key)) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+            return dest
+        return await asyncio.to_thread(_run)
+
+    async def delete(self, key: str) -> None:
+        from bson import ObjectId
+
+        def _run() -> None:
+            try:
+                self._fs.delete(ObjectId(key))
+            except Exception:  # noqa: BLE001 - already gone is fine
+                pass
+        await asyncio.to_thread(_run)
+
+
+class MemoryBlobStore:
+    """In-memory blob store for tests."""
+
+    def __init__(self) -> None:
+        self.blobs: dict[str, bytes] = {}
+        self._n = 0
+
+    async def put(self, path: str, name: str) -> str:
+        self._n += 1
+        key = f"blob{self._n}"
+        with open(path, "rb") as fh:
+            self.blobs[key] = fh.read()
+        return key
+
+    async def get(self, key: str, dest: str) -> str:
+        with open(dest, "wb") as fh:
+            fh.write(self.blobs[key])
+        return dest
+
+    async def delete(self, key: str) -> None:
+        self.blobs.pop(key, None)
+
+
+@dataclass
+class UploadResult:
+    message_id: int
+    file_id: str | None
+
+
+class Uploader(Protocol):
+    max_bytes: int | None  # None = no size limit enforced by this path
+
+    async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
+                         caption: str, thumb: str | None) -> UploadResult: ...
+
+
+class BotApiUploader:
+    """Bot API path (<= 50 MB). Files above the limit are rejected explicitly, never truncated."""
+
+    max_bytes = BOT_API_UPLOAD_LIMIT
+
+    def __init__(self, tg: TelegramClient):
+        self.tg = tg
+
+    async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
+                         caption: str, thumb: str | None) -> UploadResult:
+        msg = await self.tg.send_video(chat_id, path, duration=duration, width=width, height=height,
+                                       caption=caption, thumb_path=thumb)
+        video = msg.get("video") or {}
+        return UploadResult(int(msg["message_id"]), video.get("file_id"))
+
+
+class MtprotoUploader:
+    """Large-file path (MTProto with API ID/hash + bot token). Disabled until the backend is approved.
+
+    Until then every >50 MB file is recorded as ``blocked`` with the reason, so nothing is skipped silently.
+    """
+
+    max_bytes = None
+
+    def __init__(self, backend: str):
+        self.backend = backend
+
+    async def send_video(self, chat_id: str, path: str, *, duration: int, width: int, height: int,
+                         caption: str, thumb: str | None) -> UploadResult:
+        raise LargeFileBackendUnavailable(
+            f"large-file backend '{self.backend}' is not enabled; file needs MTProto/self-hosted Bot API")
+
+
+@dataclass
+class Deps:
+    store: st.Store
+    blobs: BlobStore
+    tg: TelegramClient
+    uploader: Uploader
+    selector: ProxySelector
+    channel_id: str
+    ffmpeg: str = "ffmpeg"
+    ffprobe: str = "ffprobe"
+    download_dir: str = "/tmp/weibo-bot"
+    poll_interval: int = 300
+
+
+class Worker:
+    def __init__(self, deps: Deps, worker_id: str):
+        self.d = deps
+        self.worker_id = worker_id
+        self.draining = False
+        self.busy = False
+        os.makedirs(deps.download_dir, exist_ok=True)
+
+    # ------------------------------------------------------------- proxy fallback
+    async def with_fallback(self, op: Callable[[str | None], Awaitable[Any]], label: str) -> Any:
+        """Direct connection first; saved proxies only if direct access fails."""
+        last: Exception | None = None
+        for proxy in self.d.selector.candidates():
+            try:
+                return await op(proxy)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                log.warning("%s failed via %s: %s", label, "direct" if proxy is None else "proxy",
+                            redact(exc, (proxy or "",)))
+        raise RuntimeError(f"{label} failed on all routes: {redact(last, ())}")
+
+    async def _http_list(self, uid: str, max_pages: int) -> list[weibo.Post]:
+        async def op(proxy: str | None) -> list[weibo.Post]:
+            async with httpx.AsyncClient(proxy=proxy, timeout=30, follow_redirects=True) as c:
+                return await weibo.list_posts(c, uid, max_pages=max_pages)
+        return await self.with_fallback(op, f"list posts {uid}")
+
+    # ------------------------------------------------------------- feed polling
+    async def poll_once(self) -> dict[str, int]:
+        """Check every enabled feed. First check of a feed is a baseline: existing posts are recorded, not sent."""
+        summary = {"feeds": 0, "new_posts": 0, "errors": 0}
+        for feed in self.d.store.list_feeds():
+            if not feed.get("enabled", True):
+                continue
+            summary["feeds"] += 1
+            uid = feed["uid"]
+            try:
+                posts = await self._http_list(uid, max_pages=1)
+            except Exception as exc:  # noqa: BLE001
+                summary["errors"] += 1
+                log.error("poll %s failed: %s", uid, redact(exc))
+                continue
+            baseline = feed.get("last_post_id") is None
+            newest = None
+            for post in posts:  # newest first
+                is_new = self.d.store.save_post(post)
+                if newest is None:
+                    newest = post.post_id
+                if is_new and not baseline:
+                    self.enqueue_post(post)
+                    summary["new_posts"] += 1
+            update: dict[str, Any] = {"last_checked_at": st.utcnow()}
+            if newest:
+                update["last_post_id"] = newest
+            self.d.store.update_feed(uid, **update)
+        return summary
+
+    def enqueue_post(self, post: weibo.Post) -> None:
+        if post.text_raw.strip():
+            self.d.store.enqueue(post.uid, post.post_id, "text", {"post_url": post.url})
+        if post.image_urls:
+            self.d.store.enqueue(post.uid, post.post_id, "images", {"post_url": post.url, "image_urls": post.image_urls,
+                                                                  "sent_images": 0})
+        if post.has_video:
+            self.d.store.enqueue(post.uid, post.post_id, "resolve", {"post_url": post.url})
+
+    async def redo_feed(self, feed: dict[str, Any], force: bool, max_pages: int = 50) -> dict[str, Any]:
+        """Paginate the feed history, enqueue everything missing, then requeue incomplete work."""
+        uid = feed["uid"]
+        posts = await self._http_list(uid, max_pages=max_pages)
+        added = 0
+        for post in posts:
+            self.d.store.save_post(post)
+            before = self.d.store.jobs_for_post(uid, post.post_id)
+            self.enqueue_post(post)
+            after = self.d.store.jobs_for_post(uid, post.post_id)
+            added += max(0, len(after) - len(before))
+        counts = self.d.store.requeue_for_redo(uid, force=force)
+        return {"posts_scanned": len(posts), "jobs_added": added, **counts}
+
+    # ------------------------------------------------------------- job processing
+    async def run_once(self) -> bool:
+        if self.draining:
+            return False
+        job = self.d.store.claim_job(self.worker_id)
+        if job is None:
+            return False
+        self.busy = True
+        try:
+            await self.process(job)
+        finally:
+            self.busy = False
+        return True
+
+    async def process(self, job: dict[str, Any]) -> None:
+        jid = job["_id"]
+        kind = job["kind"]
+        try:
+            if kind == "text":
+                await self._do_text(job)
+            elif kind == "images":
+                await self._do_images(job)
+            elif kind == "resolve":
+                await self._do_resolve(job)
+            elif kind.startswith("video:"):
+                await self._do_video(job)
+            else:
+                raise RuntimeError(f"unknown job kind {kind}")
+        except LargeFileBackendUnavailable as exc:
+            self.d.store.mark_blocked(jid, str(exc), owner=self.worker_id)
+            log.warning("job %s blocked: %s", jid, exc)
+        except (TelegramError, FileTooLargeForBotApi) as exc:
+            if getattr(exc, "permanent", False):
+                self.d.store.mark_blocked(jid, redact(exc), owner=self.worker_id)
+            else:
+                self.d.store.mark_failed(jid, redact(exc), job.get("attempts", 1), owner=self.worker_id)
+            log.warning("job %s telegram error: %s", jid, redact(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.d.store.mark_failed(jid, redact(exc), job.get("attempts", 1), owner=self.worker_id)
+            log.exception("job %s failed: %s", jid, redact(exc))
+
+    async def _do_text(self, job: dict[str, Any]) -> None:
+        post = self.d.store.get_post(job["uid"], job["post_id"])
+        chunks = weibo.split_text_exact(post["text_raw"])
+        sent = int(job.get("sent_chunks", 0))
+        ids = list(job.get("tg_message_ids", []))
+        for i in range(sent, len(chunks)):
+            msg_ids = await self.d.tg.send_texts(self.d.channel_id, [chunks[i]])
+            ids.extend(msg_ids)
+            self.d.store.update_job(job["_id"], self.worker_id, sent_chunks=i + 1, tg_message_ids=ids)
+        self.d.store.update_job(job["_id"], self.worker_id, status=st.DONE, tg_message_ids=ids,
+                                uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)
+
+    async def _do_images(self, job: dict[str, Any]) -> None:
+        urls: list[str] = list(job.get("image_urls") or [])
+        sent = int(job.get("sent_images", 0))
+        ids = list(job.get("tg_message_ids", []))
+        for i in range(sent, len(urls)):
+            path = await self._download_image(urls[i], job)
+            try:
+                size = os.path.getsize(path)
+                if size <= IMAGE_PHOTO_LIMIT:
+                    msg = await self.d.tg.send_photo(self.d.channel_id, path, caption=None)
+                else:
+                    msg = await self.d.tg.send_document(self.d.channel_id, path, caption=None)
+                ids.append(int(msg["message_id"]))
+            finally:
+                _rm(path)
+            self.d.store.update_job(job["_id"], self.worker_id, sent_images=i + 1, tg_message_ids=ids)
+        self.d.store.update_job(job["_id"], self.worker_id, status=st.DONE, tg_message_ids=ids,
+                                uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)
+
+    async def _download_image(self, url: str, job: dict[str, Any]) -> str:
+        if not url.startswith("https://"):
+            raise RuntimeError("refusing non-https image url")
+
+        async def op(proxy: str | None) -> bytes:
+            async with httpx.AsyncClient(proxy=proxy, timeout=60, follow_redirects=True) as c:
+                r = await c.get(url, headers={"Referer": "https://weibo.com/"})
+                r.raise_for_status()
+                if len(r.content) > BOT_API_UPLOAD_LIMIT:
+                    raise RuntimeError("image larger than Bot API limit")
+                return r.content
+        blob = await self.with_fallback(op, "download image")
+        ext = ".png" if url.lower().split("?")[0].endswith(".png") else ".jpg"
+        fd, path = tempfile.mkstemp(dir=self.d.download_dir, suffix=ext)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        return path
+
+    async def _do_resolve(self, job: dict[str, Any]) -> None:
+        post_url = job["post_url"]
+
+        async def op(proxy: str | None) -> dict[str, Any]:
+            return await weibo.extract_formats(post_url, proxy=proxy)
+
+        info = await self.with_fallback(op, "extract formats")
+        plan = weibo.enumerate_renditions(info.get("formats") or [])
+        if not plan.renditions and not plan.unresolved:
+            raise RuntimeError("no video renditions found")
+        for r in plan.renditions:
+            self.d.store.enqueue(job["uid"], job["post_id"], f"video:{r.key}", {
+                "post_url": post_url, "format_id": r.format_id, "label": r.label, "height": r.height,
+                "width": r.width, "fps": r.fps, "vcodec": r.vcodec, "acodec": r.acodec,
+                "needs_merge": r.needs_merge, "rendition_key": r.key})
+        for fid in plan.unresolved:
+            key = f"unresolved:{fid}"
+            self.d.store.enqueue(job["uid"], job["post_id"], f"video:{key}", {
+                "post_url": post_url, "format_id": fid, "label": f"format {fid}", "rendition_key": key})
+            self.d.store.mark_blocked(st.job_id(job["uid"], job["post_id"], f"video:{key}"),
+                                      f"format {fid} has video but no audio track to pair with")
+        self.d.store.update_job(job["_id"], self.worker_id, status=st.DONE, error=None,
+                                renditions=[r.describe() for r in plan.renditions], unresolved=plan.unresolved,
+                                lease_owner=None, lease_until=None)
+
+    async def _do_video(self, job: dict[str, Any]) -> None:
+        jid = job["_id"]
+        owner = self.worker_id
+        name = f"{job['uid']}_{job['post_id']}_{job['rendition_key'].replace('/', '_')}"
+        path = None
+        thumb = None
+        try:
+            if job.get("storage_key"):
+                # Resume from durable storage: no re-download needed.
+                path = os.path.join(self.d.download_dir, name + ".mp4")
+                await self.d.blobs.get(job["storage_key"], path)
+                thumb = path + ".jpg"
+                if job.get("thumb_key"):
+                    await self.d.blobs.get(job["thumb_key"], thumb)
+            else:
+                self.d.store.update_job(jid, owner, status=st.RUNNING)
+                path, thumb, meta = await self._download_and_prepare(job, name)
+                key = await self.d.blobs.put(path, os.path.basename(path))
+                tkey = await self.d.blobs.put(thumb, os.path.basename(thumb))
+                self.d.store.update_job(jid, owner, status=st.DOWNLOADED, storage_key=key, thumb_key=tkey,
+                                        size_bytes=meta["size_bytes"], sha256=meta["sha256"],
+                                        duration=meta["duration"], width=meta["width"], height=meta["height"],
+                                        fps=meta["fps"], codec=meta["vcodec"], audio_codec=meta["acodec"],
+                                        faststart=meta["faststart"])
+            size = os.path.getsize(path)
+            limit = self.d.uploader.max_bytes
+            if limit is not None and size > limit:
+                # Keep the durable copy so it can be sent once a large-file backend is configured.
+                raise LargeFileBackendUnavailable(
+                    f"{size / 1048576:.1f} MB exceeds the {limit / 1048576:.0f} MB limit of the configured upload path; "
+                    "enable the large-file backend, then /redo")
+            self.d.store.update_job(jid, owner, status=st.UPLOADING)
+            meta = self.d.store.get_job(jid) or {}
+            caption = f"{job.get('label', '')}\n{job.get('post_url', '')}".strip()
+            res = await self.d.uploader.send_video(
+                self.d.channel_id, path, duration=int(round(meta.get("duration") or 0)),
+                width=int(meta.get("width") or job.get("width") or 0),
+                height=int(meta.get("height") or job.get("height") or 0),
+                caption=caption, thumb=thumb)
+            self.d.store.update_job(jid, owner, status=st.DONE, tg_chat_id=str(self.d.channel_id),
+                                    tg_message_id=res.message_id, tg_file_id=res.file_id,
+                                    uploaded_at=st.utcnow(), error=None, lease_owner=None, lease_until=None)
+            # Upload confirmed: release the durable copy (re-read: keys were written during this run).
+            current = self.d.store.get_job(jid) or {}
+            if current.get("storage_key"):
+                await self.d.blobs.delete(current["storage_key"])
+            if current.get("thumb_key"):
+                await self.d.blobs.delete(current["thumb_key"])
+            self.d.store.update_job(jid, None, storage_key=None, thumb_key=None)
+        except LargeFileBackendUnavailable:
+            raise
+        finally:
+            for p in (path, thumb):
+                if p:
+                    _rm(p)
+
+    async def _download_and_prepare(self, job: dict[str, Any], name: str) -> tuple[str, str, dict[str, Any]]:
+        rendition = weibo.Rendition(
+            key=job["rendition_key"], format_id=job["format_id"], width=int(job.get("width") or 0),
+            height=int(job.get("height") or 0), fps=float(job.get("fps") or 0), vcodec=str(job.get("vcodec") or ""),
+            acodec=str(job.get("acodec") or ""), ext="mp4", tbr=0, needs_merge=bool(job.get("needs_merge")),
+            label=str(job.get("label") or ""))
+
+        async def op(proxy: str | None) -> str:
+            return await weibo.download_rendition(job["post_url"], rendition, self.d.download_dir, name,
+                                                  proxy=proxy, ffmpeg=self.d.ffmpeg)
+        path = await self.with_fallback(op, f"download {job['rendition_key']}")
+        info = await media.verify_video(path, self.d.ffprobe, expected_height=rendition.height or None)
+        await media.ensure_faststart(path, self.d.ffmpeg)
+        info = await media.verify_video(path, self.d.ffprobe, expected_height=rendition.height or None)
+        thumb = path + ".jpg"
+        await media.make_thumbnail(path, thumb, info.duration, self.d.ffmpeg)
+        meta = info.to_dict()
+        meta["size_bytes"] = info.size_bytes
+        return path, thumb, meta
+
+
+def _rm(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass

@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+proxies.txt
+proxy_pool.json
+downloads/
+tmp/
+*.mp4
+*.mkv
+*.webm
+*.jpg
+*.jpeg
+*.png
+*.session
+*.session-journal
