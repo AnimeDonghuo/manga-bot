@@ -138,10 +138,49 @@ class WeiboApiError(RuntimeError):
     """Weibo answered but did not return timeline data. The message is shown to the owner."""
 
 
+def _has_session_cookie(client: httpx.AsyncClient) -> bool:
+    return any(c.name == "SUB" for c in client.cookies.jar)
+
+
+async def visitor_flow(client: httpx.AsyncClient) -> None:
+    """Weibo guest session, same exchange yt-dlp uses: genvisitor -> visitor?a=incarnate.
+
+    The second call sets the SUB cookie that the timeline API requires (ok=-100 without it).
+    """
+    import json as _json
+    import random as _random
+
+    fp = _json.dumps({"os": "1", "browser": "Chrome120,0,0,0", "fonts": "undefined",
+                      "screenInfo": "1920*1080*24", "plugins": ""}, separators=(",", ":"))
+    gen = await client.post("https://passport.weibo.com/visitor/genvisitor",
+                            data={"cb": "gen_callback", "fp": fp},
+                            headers={"User-Agent": MOBILE_UA, "Referer": "https://passport.weibo.com/"})
+    gen.raise_for_status()
+    text = gen.text
+    payload = _json.loads(text[text.index("(") + 1: text.rindex(")")])
+    data = payload.get("data") or {}
+    tid = data.get("tid")
+    if not tid:
+        raise WeiboApiError("guest visitor token missing")
+    inc = await client.get("https://passport.weibo.com/visitor/visitor",
+                           params={"a": "incarnate", "t": tid, "w": 3 if data.get("new_tid") else 2,
+                                   "c": f"{int(data.get('confidence', 100)):03d}", "gc": "",
+                                   "cb": "cross_domain", "from": "weibo", "_rand": _random.random()},
+                           headers={"User-Agent": MOBILE_UA, "Referer": "https://passport.weibo.com/"})
+    inc.raise_for_status()
+    # The session cookies are issued for the passport/weibo.com domain. Mirror them onto weibo.cn so the
+    # m.weibo.cn timeline API receives them (cookie jars refuse cross-domain Set-Cookie from passport).
+    for cookie in list(client.cookies.jar):
+        if cookie.name in ("SUB", "SUBP") and cookie.value:
+            client.cookies.set(cookie.name, cookie.value, domain=".weibo.cn", path="/")
+
+
 async def warm_guest(client: httpx.AsyncClient, uid: str) -> None:
-    """Visit the profile page first so the guest cookies (XSRF-TOKEN, _T_WM, ...) are set."""
+    """Visit the profile page, then establish the guest session (SUB cookie) if it is missing."""
     resp = await client.get(f"https://m.weibo.cn/u/{uid}", headers={"User-Agent": MOBILE_UA})
     resp.raise_for_status()
+    if not _has_session_cookie(client):
+        await visitor_flow(client)
 
 
 async def fetch_page(client: httpx.AsyncClient, uid: str, since_id: str | None = None) -> tuple[list[Post], str | None]:
@@ -176,7 +215,14 @@ async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1) ->
     since: str | None = None
     await warm_guest(client, uid)
     for _ in range(max_pages):
-        posts, since = await fetch_page(client, uid, since)
+        try:
+            posts, since = await fetch_page(client, uid, since)
+        except WeiboApiError as exc:
+            if "ok=-100" not in str(exc) or since is not None:
+                raise
+            # Session expired or was never issued: establish a fresh guest session and retry once.
+            await visitor_flow(client)
+            posts, since = await fetch_page(client, uid, since)
         for p in posts:
             if p.post_id not in seen:
                 seen.add(p.post_id)

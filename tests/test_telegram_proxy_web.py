@@ -260,3 +260,38 @@ def test_root_is_503_html_free_when_dashboard_disabled_but_still_probe_safe():
         async with TestClient(TestServer(app)) as c:
             assert (await c.get("/")).status == 200
     run(go())
+
+
+def test_telegram_409_conflict_backs_off_instead_of_hammering():
+    import main as main_mod
+
+    class Conflict(Exception):
+        code = 409
+
+    sleeps = []
+
+    async def fake_sleep(sec):
+        sleeps.append(sec)
+        raise SystemExit  # stop the loop after the first backoff
+
+    class FakeTg:
+        async def get_updates(self, offset):
+            raise Conflict("getUpdates failed (409)")
+
+    class Settings:
+        secrets = ()
+
+    app = main_mod.App.__new__(main_mod.App)
+    app.stop_event = asyncio.Event()
+    app.tg = FakeTg()
+    app.router = object()
+    app.s = Settings()
+    app.store = type("S", (), {"get_offset": lambda self: 0})()
+    orig = main_mod.asyncio.sleep
+    main_mod.asyncio.sleep = fake_sleep
+    try:
+        with pytest.raises(SystemExit):
+            run(app._telegram_loop())
+    finally:
+        main_mod.asyncio.sleep = orig
+    assert sleeps == [30]

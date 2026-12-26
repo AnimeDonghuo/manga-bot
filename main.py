@@ -136,6 +136,12 @@ class App:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "code", None) == 409:
+                    # Another instance is long-polling this bot (e.g. the previous deploy still running).
+                    # Only one instance may poll; back off instead of hammering the API.
+                    log.warning("getUpdates conflict: another bot instance is polling; waiting 30s")
+                    await asyncio.sleep(30)
+                    continue
                 log.error("telegram poll error: %s", redact(exc, self.s.secrets))
                 await asyncio.sleep(min(60, backoff))
                 backoff *= 2
