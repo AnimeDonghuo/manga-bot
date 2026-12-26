@@ -169,7 +169,7 @@ class CommandRouter:
             name = str(f.get("screen_name") or "")
             if name and lang:
                 try:
-                    name = await translate_text(name, lang)
+                    name, _route = await self._translate_via_routes(name, lang, timeout=12)
                 except Exception:  # noqa: BLE001 - fall back to the original name
                     pass
             label = f"{name} ({f['uid']})" if name else f"uid {f['uid']}"
@@ -346,17 +346,59 @@ class CommandRouter:
             return f"No jobs for post {key}."
         return "\n\n".join(_job_detail(j) for j in jobs)[:REPLY_LIMIT]
 
+    def _proxy_candidates(self, limit: int = 4) -> list[str | None]:
+        """Direct first, then saved proxies (supervisor selector, else the store).
+
+        Translation rate limits are per egress IP, so if Koyeb's direct IP is
+        limited a saved proxy with a different IP can still translate.
+        """
+        candidates: list[Any] = []
+        selector = getattr(self.ctx.supervisor, "selector", None)
+        if selector is not None and hasattr(selector, "candidates"):
+            try:
+                candidates = list(selector.candidates() or [])
+            except Exception:  # noqa: BLE001 - fall back to store/direct below
+                candidates = []
+        if not any(c is not None for c in candidates):
+            try:
+                candidates += list(self.ctx.store.list_proxies() or [])
+            except Exception:  # noqa: BLE001
+                pass
+        ordered: list[str | None] = []
+        seen: set[str | None] = set()
+        for proxy in [None, *[c for c in candidates if c]]:
+            if proxy not in seen:
+                seen.add(proxy)
+                ordered.append(proxy)
+        return ordered[:limit]
+
+    async def _translate_via_routes(self, text: str, target: str, *, timeout: float = 12) -> tuple[str, str | None]:
+        """Translate via direct, then saved proxies; return (text, route_used)."""
+        last: Exception | None = None
+        for proxy in self._proxy_candidates():
+            try:
+                return await translate_text(text, target, proxy=proxy, timeout=timeout), proxy
+            except Exception as exc:  # noqa: BLE001 - try the next route
+                last = exc
+                log.debug("bot translation via %s failed (%s)", "direct" if proxy is None else redact_proxy(proxy),
+                          type(exc).__name__)
+        raise (last if last is not None else RuntimeError("translation failed"))
+
     async def _tra_probe(self, code: str) -> str:
         """Live translation check appended to /tra replies, so the owner sees
-        immediately whether the endpoints are reachable from this server."""
+        immediately whether the endpoints are reachable from this server (direct
+        or via a saved proxy, which can bypass per-IP rate limits)."""
         sample = "你好，世界！这是一个测试。"
         try:
-            out = await translate_text(sample, code, timeout=12)
+            out, proxy = await self._translate_via_routes(sample, code, timeout=12)
         except Exception as exc:  # noqa: BLE001 - report, never fail the command
             return (f"\n⚠️ Live test FAILED ({type(exc).__name__}) - translation is unreachable "
-                    "from this server right now, so new posts will fall back to the original "
-                    "language until it responds again. /about shows the last error.")
-        return f"\n✅ Live test works: {sample} → {out}"
+                    "from this server right now (direct and any saved proxies tried), so new posts "
+                    "will fall back to the original language until it responds again. Add a proxy "
+                    "with /addproxy or in Dashboard → Proxies — a different IP often bypasses the "
+                    "rate limit. /about shows the last error.")
+        route = "direct" if proxy is None else f"proxy {redact_proxy(proxy)}"
+        return f"\n✅ Live test works via {route}: {sample} → {out}"
 
     async def cmd_tra(self, _m: dict[str, Any], args: list[str]) -> RichReply | str:
         """Choose the post translation language (persisted; applied to new posts).

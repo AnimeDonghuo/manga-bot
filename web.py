@@ -1,4 +1,4 @@
-"""HTTP surface: /healthz (liveness), /readyz (Mongo + worker readiness), owner-only /dashboard."""
+"""HTTP surface: / (browser landing/redirect), /healthz, /readyz, owner-only /dashboard."""
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +27,36 @@ def _check_basic(request: web.Request, password: str) -> bool:
     except (ValueError, UnicodeDecodeError):
         return False
     return hmac.compare_digest(user, DASHBOARD_USER) and hmac.compare_digest(pwd, password)
+
+
+def _root_page(dashboard_enabled: bool) -> str:
+    """Data-free landing page for the service root (scripts/probes that don't ask for HTML)."""
+    if dashboard_enabled:
+        action = ('<p><a href="/dashboard">Open owner dashboard</a></p>'
+                  '<p>Login with username <code>owner</code> and your '
+                  '<code>DASHBOARD_PASSWORD</code>.</p>')
+    else:
+        action = ('<p>Dashboard disabled: set <code>DASHBOARD_PASSWORD</code> on Koyeb, '
+                  'redeploy, then open the dashboard.</p>')
+    return ('<!doctype html><html><head><meta charset="utf-8">'
+            "<title>Weibo → Telegram bot</title>"
+            "<style>body{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}"
+            "a{color:#0b5cad;font-weight:600}</style></head><body>"
+            "<h1>Weibo → Telegram</h1><p>Service is running.</p>" + action +
+            '<p><a href="/healthz">/healthz</a> · <a href="/readyz">/readyz</a></p>'
+            "</body></html>")
+
+
+def _login_page() -> str:
+    """Shown after the browser Basic-auth prompt is cancelled/dismissed (401 body)."""
+    return ('<!doctype html><html><head><meta charset="utf-8">'
+            "<title>Owner login required</title>"
+            "<style>body{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}</style>"
+            "</head><body><h1>Owner login required</h1>"
+            "<p>Your browser should have prompted for login. Use username <code>owner</code> "
+            "and the <code>DASHBOARD_PASSWORD</code> set on Koyeb.</p>"
+            '<p><a href="/dashboard">Try the dashboard login again</a> · '
+            '<a href="/">Service home</a></p></body></html>')
 
 PROXY_SCRIPT = """<script>
 function proxyMsg(t){var el=document.getElementById('proxyMsg'); if(el){el.textContent=t;}}
@@ -78,15 +108,24 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
         if not dashboard_password:
             return web.Response(status=503, text="Dashboard disabled: set DASHBOARD_PASSWORD.")
         if not _check_basic(request, dashboard_password):
-            return web.Response(status=401, text="Authentication required", headers={"WWW-Authenticate": 'Basic realm="owner"'})
+            return web.Response(status=401, text=_login_page(), content_type="text/html",
+                                headers={"WWW-Authenticate": 'Basic realm="owner"'})
         return web.Response(text=render_dashboard(store), content_type="text/html")
 
     async def root(request: web.Request) -> web.Response:
-        # Unauthenticated "/" answers 200 so HTTP health probes that hit the root pass.
-        # It reveals no data; with valid owner credentials it serves the dashboard.
+        # Browsers opening the service URL land on the dashboard login instead of raw JSON.
+        # Non-browser probes/scripts keep a data-free 200 (and /healthz stays the canonical
+        # liveness endpoint). Valid owner credentials serve the dashboard directly here too.
         if dashboard_password and _check_basic(request, dashboard_password):
             return await dashboard(request)
-        return web.json_response({"status": "ok", "dashboard": "owner login required"})
+        accept = request.headers.get("Accept", "").lower()
+        if dashboard_password and "text/html" in accept:
+            return web.Response(status=302, headers={"Location": "/dashboard"},
+                                text="Redirecting to /dashboard")
+        if "application/json" in accept and "text/html" not in accept:
+            state = "owner login required" if dashboard_password else "disabled: set DASHBOARD_PASSWORD"
+            return web.json_response({"status": "ok", "dashboard": state})
+        return web.Response(text=_root_page(bool(dashboard_password)), content_type="text/html")
 
     async def proxies_api(request: web.Request) -> web.Response:
         """Owner-only proxy management (same Basic auth as the dashboard).
@@ -214,16 +253,17 @@ h2{{margin-top:28px}}</style></head><body>
 <h1>Weibo → Telegram</h1>
 <p>Feeds: <b>{_e(s['feeds'])}</b> · Posts: <b>{_e(s['posts'])}</b> · Failed: <b>{_e(s['failed'])}</b> · Blocked: <b>{_e(s['blocked'])}</b></p>
 <p>Jobs by status: {_e(s['jobs'])}</p>
-<h2>Proxies</h2>
-<p>Saved proxies are tried automatically when the direct Weibo connection fails (datacenter IPs like Koyeb's get walled).
+<p><a href="#proxies">Proxies</a> · <a href="#feeds">Feeds</a> · <a href="#queue">Queue</a> · <a href="#uploads">Uploads</a> · <a href="#errors">Errors</a></p>
+<h2 id="proxies">Proxies</h2>
+<p>Saved proxies are tried automatically when the direct connection fails — for Weibo pages/downloads <b>and</b> for translation endpoints (Google/Edge/MyMemory), so a proxy with a different IP can bypass per-IP rate limits on Koyeb's shared egress.
 You can also add them from Telegram with <code>/addproxy</code>. Passwords are masked below; proxies are stored in MongoDB.</p>
 <ul>{proxy_rows or '<li>none saved</li>'}</ul>
 <p><textarea id="proxyText" rows="4" cols="70" placeholder="socks5://user:pass@host:port (one per line)"></textarea></p>
 <p><input type="file" id="proxyFile" accept=".txt,text/plain"> <button type="button" onclick="addProxies()">Add proxies</button></p>
 <p id="proxyMsg"></p>
 <h2>Uploads</h2><ul>{up or '<li>none</li>'}</ul>
-<h2>Feeds</h2><table><tr><th>ID</th><th>UID</th><th>Last post</th><th>Last checked</th><th>Last error</th></tr>{feed_rows}</table>
-<h2>Queue / in progress</h2><table><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Label</th></tr>{queue_rows}</table>
-<h2>Recent channel uploads</h2><table><tr><th>Job</th><th>Label</th><th>Bytes</th><th>Message ID</th><th>Uploaded</th></tr>{upload_rows}</table>
-<h2>Errors</h2><table><tr><th>Job</th><th>Status</th><th>Error</th></tr>{error_rows}</table>
+<h2 id="feeds">Feeds</h2><table><tr><th>ID</th><th>UID</th><th>Last post</th><th>Last checked</th><th>Last error</th></tr>{feed_rows}</table>
+<h2 id="queue">Queue / in progress</h2><table><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Label</th></tr>{queue_rows}</table>
+<h2 id="uploads">Recent channel uploads</h2><table><tr><th>Job</th><th>Label</th><th>Bytes</th><th>Message ID</th><th>Uploaded</th></tr>{upload_rows}</table>
+<h2 id="errors">Errors</h2><table><tr><th>Job</th><th>Status</th><th>Error</th></tr>{error_rows}</table>
 {PROXY_SCRIPT}\n</body></html>"""

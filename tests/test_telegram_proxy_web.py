@@ -295,3 +295,45 @@ def test_telegram_409_conflict_backs_off_instead_of_hammering():
     finally:
         main_mod.asyncio.sleep = orig
     assert sleeps == [30]
+
+
+def test_root_browser_redirects_to_dashboard_and_probes_stay_safe():
+    from aiohttp.test_utils import TestClient
+    store = _web_store()
+    store.enqueue("7453780346", "3", "text", {})
+    app = build_app(store, dashboard_password="pw-123456", worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            # Browser opening the service URL lands on the dashboard login, not raw JSON.
+            browser = await c.get("/", headers={"Accept": "text/html,application/xhtml+xml"},
+                                  allow_redirects=False)
+            assert browser.status == 302 and browser.headers.get("Location") == "/dashboard"
+            # Non-HTML clients get a data-free landing page (200), never feed/job data.
+            landing = await c.get("/")
+            assert landing.status == 200
+            body = await landing.text()
+            assert "Open owner dashboard" in body and "DASHBOARD_PASSWORD" in body
+            assert "7453780346" not in body
+            # JSON clients keep the old probe-safe contract.
+            js = await c.get("/", headers={"Accept": "application/json"})
+            assert js.status == 200
+            assert (await js.json()) == {"status": "ok", "dashboard": "owner login required"}
+            # Cancelled Basic-auth prompt shows a helpful HTML 401 page, still challenged.
+            dash = await c.get("/dashboard")
+            assert dash.status == 401 and "text/html" in dash.content_type
+            assert "Owner login required" in await dash.text()
+    run(go())
+
+
+def test_root_when_dashboard_disabled_tells_owner_to_set_password():
+    from aiohttp.test_utils import TestClient
+    app = build_app(_web_store(), dashboard_password=None, worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            r = await c.get("/", headers={"Accept": "text/html"})
+            assert r.status == 200  # still probe-safe, no redirect into a disabled dashboard
+            body = await r.text()
+            assert "Dashboard disabled" in body and "DASHBOARD_PASSWORD" in body
+    run(go())

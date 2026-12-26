@@ -753,3 +753,37 @@ def test_worker_records_and_clears_translation_error(world, monkeypatch):
     world.store.enqueue("7453780346", "82", "text", {})
     run(w.run_once())
     assert world.store.get_setting("translate_last_error") == ""  # cleared on success
+
+
+@pytest.mark.asyncio
+async def test_tra_probe_falls_back_to_saved_proxy(monkeypatch, bot_env):
+    """Direct IP rate-limited (429) -> the /tra live probe succeeds via a saved proxy."""
+    _router, store = bot_env
+    calls = []
+
+    async def fake_translate(text, target, proxy=None, timeout=None, **kw):
+        calls.append(proxy)
+        if proxy is None:
+            raise RuntimeError("429 rate limited")
+        return "Hello, world! This is a test."
+
+    monkeypatch.setattr("bot.translate_text", fake_translate)
+
+    class Sel:
+        def candidates(self):
+            return [None, "socks5://10.0.0.9:1080"]
+
+    class Sup:
+        selector = Sel()
+
+        async def restart_workers(self):
+            pass
+
+        def start_redo(self, *a, **kw):
+            pass
+
+    router = CommandRouter(Context(store=store, tg=None, supervisor=Sup(), owner_user_id=OWNER))
+    out = await router.handle_message(msg("/tra en"))
+    assert calls == [None, "socks5://10.0.0.9:1080"]
+    assert "via proxy" in out and "10.0.0.9" in out and "Hello, world!" in out
+    assert store.get_setting("translate_to") == "en"

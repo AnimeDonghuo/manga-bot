@@ -14,7 +14,7 @@ State lives in MongoDB (metadata + GridFS media), so restarts and redeploys do n
 | `worker.py` | Pipeline: baseline polling, text/image/video jobs, GridFS durable copies, upload limits |
 | `telegram_api.py` | Bot API client: FloodWait/retries, token redaction, explicit 50 MB guard |
 | `bot.py` | Owner-only commands (every command checks `OWNER_USER_ID`) |
-| `web.py` | `/healthz`, `/readyz`, owner-authenticated `/dashboard` + `/dashboard/proxies` API/UI |
+| `web.py` | `/` browser landing/redirect, `/healthz`, `/readyz`, owner-authenticated `/dashboard` + `/dashboard/proxies` API/UI |
 | `proxy_pool.py` | Proxy pool: `python proxy_pool.py check --proxy-file proxies.txt` (verified only, mode 600); selector also uses MongoDB-saved proxies |
 | `mtproto_uploader.py` | Large-file MTProto path (cbgram), in-memory session |
 | `tests/` | 95 offline tests. Run with `FFPROBE_PATH=<ffprobe> pytest tests/` (media tests need ffmpeg and ffprobe) |
@@ -61,12 +61,17 @@ the cookie has expired — repeat the steps above (typically every few weeks/mon
 ## Proxies (Telegram bot or dashboard UI)
 
 Proxies are tried automatically, in order, only after the direct connection fails:
-direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved proxies either way:
+direct → `proxy_pool.json` file pool → proxies saved in MongoDB. They are used for Weibo fetches/downloads
+**and for translation endpoints** (the `/tra` live test, `/rss` feed names, and post translations). Because
+translation rate limits are per egress IP, a saved proxy with a different IP can bypass limits hit on
+Koyeb's shared direct IP — add one below, then run `/tra en` again and the reply shows which route worked.
+Add saved proxies either way:
 
 - **Telegram:** `/addproxy <scheme://[user:pass@]host:port> [more]`, `/proxy` to list (passwords masked),
   `/delproxy <proxy-url>` to remove, `/checkproxy <proxy-url>` to live-test one in the background
   (latest-post API + video bytes; a passing proxy is auto-saved).
-- **Dashboard:** open `/dashboard` (owner login), **Proxies** section — paste URLs (one per line)
+- **Dashboard:** open the service URL (browsers redirect from `/` to `/dashboard`) or go straight to
+  `/dashboard`; log in as `owner` with `DASHBOARD_PASSWORD`. **Proxies** section — paste URLs (one per line)
   or upload a `.txt` file with the file picker, then **Add proxies**; remove with the per-row button.
   API equivalents: `GET/POST/DELETE /dashboard/proxies` (same owner Basic auth; POST accepts JSON
   `{text|url|proxies[]}`, form fields, an uploaded file part, or a raw text body). Credentials are
@@ -116,6 +121,9 @@ direct → `proxy_pool.json` file pool → proxies saved in MongoDB. Add saved p
 
 - Build: Dockerfile in repo root. Port: `PORT` (container binds `0.0.0.0`).
 - Health check: HTTP `GET /healthz` on the service port (liveness). Use `GET /readyz` for readiness (MongoDB + worker heartbeat).
+- Dashboard: open the service URL in a browser — `/` redirects to `/dashboard`, login `owner` / `DASHBOARD_PASSWORD`
+  (set it in Koyeb env and redeploy if missing; the landing page says so too). Scripts/probes that don't send
+  `Accept: text/html` still get a data-free 200 JSON/landing response at `/`, so root health probes keep passing.
 - Restart policy: automatic restart on failure. SIGTERM triggers a drain: in-flight job finishes, leases are released.
 - Put every variable above in Koyeb secrets, not in the repo.
 - Run **exactly one** instance per bot token. A second poller (old deploy still running, another
