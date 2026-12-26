@@ -90,7 +90,7 @@ def test_mtproto_send_video_passes_metadata_and_returns_ids(tmp_path):
     chat, kw = fake.calls[0]
     # The numeric channel id is resolved to a peer object before sending
     # (fresh MTProto sessions fail with PEER_ID_INVALID otherwise).
-    assert fake.get_chat_calls == ["-100"]
+    assert fake.get_chat_calls == [-100]  # normalized to int (digit strings hit pyrogram's phone path)
     # Chat objects are unhashable in pyrogram internals: sends go by numeric id
     # (resolved from the peer cache that get_chat just populated), never the object.
     assert chat == -1001234567890 and chat is not fake.chat_obj
@@ -171,7 +171,7 @@ def test_peer_resolved_once_and_cached(tmp_path):
     kw = dict(duration=1, width=1, height=1, caption="", thumb=None)
     asyncio.run(up.send_video("-1001234567890", str(video), **kw))
     asyncio.run(up.send_video("-1001234567890", str(video), **kw))
-    assert fake.get_chat_calls == ["-1001234567890"]  # resolved once, then cached
+    assert fake.get_chat_calls == [-1001234567890]  # resolved once (as int), then cached
     assert all(call[0] == -1001234567890 for call in fake.calls)  # numeric id, not Chat objects
 
 
@@ -184,7 +184,7 @@ def test_peer_fallback_to_raw_id_when_get_chat_fails(tmp_path):
     res = asyncio.run(up.send_video("-1001234567890", str(video), duration=1, width=1,
                                     height=1, caption="", thumb=None))
     assert res.message_id == 4242
-    assert fake.calls[0][0] == "-1001234567890"  # last-resort: raw numeric id
+    assert fake.calls[0][0] == -1001234567890 and isinstance(fake.calls[0][0], int)  # last-resort: numeric int id
 
 
 def test_peer_persisted_in_store_and_reused_after_restart(tmp_path):
@@ -241,7 +241,7 @@ def test_sendable_always_returns_primitive():
     assert s(_t.SimpleNamespace(user_id=4242, access_hash=1)) == 4242
     assert s(_t.SimpleNamespace(id=-1001234567890)) == -1001234567890
     assert s(_t.SimpleNamespace(id=4242)) == 4242
-    assert s(4242) == 4242 and s("-1001234567890") == "-1001234567890"
+    assert s(4242) == 4242 and s("-1001234567890") == -1001234567890 and s("1685470205") == 1685470205 and s("@someone") == "@someone"
 
 
 def test_routing_large_files_go_to_owner_dm(tmp_path):
@@ -272,3 +272,69 @@ def test_routing_large_files_go_to_owner_dm(tmp_path):
     assert chats["bot"] == "-100777"  # <=50MB still goes to the channel
     assert asyncio.run(up.send_video("-100777", str(big), **kw)).message_id == 2
     assert chats["mt"] == "1685470205"  # >50MB goes to the owner DM, not the channel
+
+
+class OwnerFakeClient(FakeClient):
+    """Bot session that cannot get_chat(OWNER) and whose GetUsers(0) yields no
+    access hash — the owner peer only exists in the session dialogs."""
+
+    OWNER = 1685470205
+
+    def __init__(self):
+        super().__init__()
+        self.primed = []
+        self.invoked = []
+
+    async def fetch_peers(self, peers):
+        self.primed.extend(peers)
+
+    async def invoke(self, func):
+        name = type(func).__name__
+        self.invoked.append(name)
+        if name == "GetUsers":
+            return types.SimpleNamespace(users=[types.SimpleNamespace(id=self.OWNER, access_hash=0)])
+        if name == "GetDialogs":
+            return types.SimpleNamespace(
+                users=[types.SimpleNamespace(id=self.OWNER, access_hash=999)], chats=[])
+        raise RuntimeError(name)
+
+
+def test_owner_dm_peer_harvested_from_dialogs_primed_and_sent_as_int(tmp_path):
+    fake = OwnerFakeClient()
+    fake.fail_get_chat = True
+    store = FakeStore()
+    up = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake, store=store)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 10)
+    # Owner DM arrives as a numeric STRING (RoutingUploader passes str(OWNER_USER_ID)).
+    res = asyncio.run(up.send_video("1685470205", str(video), duration=1, width=1,
+                                    height=1, caption="", thumb=None))
+    assert res.message_id == 4242
+    assert fake.invoked == ["GetUsers", "GetDialogs"]  # dialogs saved the day
+    assert any(getattr(p, "id", None) == OwnerFakeClient.OWNER
+               and getattr(p, "access_hash", None) == 999 for p in fake.primed)
+    sent = fake.calls[0][0]
+    assert sent == OwnerFakeClient.OWNER and isinstance(sent, int)  # never the digit string
+    import json
+    assert json.loads(store.get_setting("mtproto_peer:1685470205")) == {
+        "kind": "user", "id": OwnerFakeClient.OWNER, "access_hash": 999}
+
+
+def test_persisted_owner_peer_is_primed_after_restart(tmp_path):
+    import json
+
+    store = FakeStore()
+    store.set_setting("mtproto_peer:1685470205",
+                      json.dumps({"kind": "user", "id": OwnerFakeClient.OWNER, "access_hash": 999}))
+    fake = OwnerFakeClient()
+    fake.fail_get_chat = True  # would fail if it tried to resolve live
+    up = MtprotoUploader(12345, "hash", TOKEN, workdir=str(tmp_path), client=fake, store=store)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x" * 10)
+    res = asyncio.run(up.send_video("1685470205", str(video), duration=1, width=1,
+                                    height=1, caption="", thumb=None))
+    assert res.message_id == 4242
+    assert fake.get_chat_calls == []  # remembered peer reused
+    assert len(fake.primed) == 1 and type(fake.primed[0]).__name__ == "User"
+    assert fake.primed[0].id == OwnerFakeClient.OWNER and fake.primed[0].access_hash == 999
+    assert fake.calls[0][0] == OwnerFakeClient.OWNER

@@ -698,7 +698,7 @@ def _short_error(error: Any) -> str:
     if "large_file_backend is not mtproto" in low:
         return "too large (>50MB) \u2014 MTProto OFF (see /about), then /redo"
     if "peer_id_invalid" in low:
-        return "MTProto can't see the channel \u2014 make sure the bot is an ADMIN there, then /redo"
+        return "MTProto could not resolve the upload destination (peer_id_invalid) - send the bot /start in DM once, then /redo"
     if "mtproto upload failed" in low or "mtproto upload returned" in low:
         return "MTProto upload failed \u2014 check server logs (TELEGRAM_API_ID/HASH?)"
     if "bot api limit" in low or ("exceeds" in low and "limit" in low):
