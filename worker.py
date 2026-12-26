@@ -192,6 +192,7 @@ class Worker:
             except Exception as exc:  # noqa: BLE001
                 summary["errors"] += 1
                 log.error("poll %s failed: %s", uid, redact(exc))
+                self.d.store.update_feed(uid, last_error=redact(exc)[:300], last_checked_at=st.utcnow())
                 continue
             baseline = feed.get("last_post_id") is None
             newest = None
@@ -202,7 +203,7 @@ class Worker:
                 if is_new and not baseline:
                     self.enqueue_post(post)
                     summary["new_posts"] += 1
-            update: dict[str, Any] = {"last_checked_at": st.utcnow()}
+            update: dict[str, Any] = {"last_checked_at": st.utcnow(), "last_error": None}
             if newest:
                 update["last_post_id"] = newest
             self.d.store.update_feed(uid, **update)

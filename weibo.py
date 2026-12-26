@@ -134,21 +134,31 @@ def parse_mblog(mblog: dict[str, Any], uid: str) -> Post:
     )
 
 
+class WeiboApiError(RuntimeError):
+    """Weibo answered but did not return timeline data. The message is shown to the owner."""
+
+
+async def warm_guest(client: httpx.AsyncClient, uid: str) -> None:
+    """Visit the profile page first so the guest cookies (XSRF-TOKEN, _T_WM, ...) are set."""
+    resp = await client.get(f"https://m.weibo.cn/u/{uid}", headers={"User-Agent": MOBILE_UA})
+    resp.raise_for_status()
+
+
 async def fetch_page(client: httpx.AsyncClient, uid: str, since_id: str | None = None) -> tuple[list[Post], str | None]:
     """Fetch one page of a user's timeline. Returns posts and the next since_id (None at the end)."""
     params = {"containerid": f"107603{uid}"}
     if since_id:
         params["since_id"] = since_id
-    # Guest visitor cookies are set by the first request to m.weibo.cn.
-    resp = await client.get(
-        CONTAINER_API,
-        params=params,
-        headers={"User-Agent": MOBILE_UA, "Referer": f"https://m.weibo.cn/u/{uid}", "X-Requested-With": "XMLHttpRequest"},
-    )
+    headers = {"User-Agent": MOBILE_UA, "Referer": f"https://m.weibo.cn/u/{uid}", "X-Requested-With": "XMLHttpRequest"}
+    xsrf = client.cookies.get("XSRF-TOKEN")
+    if xsrf:
+        headers["X-XSRF-TOKEN"] = xsrf
+    resp = await client.get(CONTAINER_API, params=params, headers=headers)
     resp.raise_for_status()
     body = resp.json()
     if body.get("ok") != 1:
-        return [], None
+        msg = str(body.get("msg") or body.get("message") or "no timeline data")
+        raise WeiboApiError(f"Weibo timeline API returned ok={body.get('ok')}: {msg[:120]}")
     data = body.get("data") or {}
     posts: list[Post] = []
     for card in data.get("cards") or []:
@@ -164,6 +174,7 @@ async def list_posts(client: httpx.AsyncClient, uid: str, max_pages: int = 1) ->
     out: list[Post] = []
     seen: set[str] = set()
     since: str | None = None
+    await warm_guest(client, uid)
     for _ in range(max_pages):
         posts, since = await fetch_page(client, uid, since)
         for p in posts:

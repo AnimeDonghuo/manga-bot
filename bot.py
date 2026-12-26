@@ -93,7 +93,12 @@ class CommandRouter:
         feeds = self.ctx.store.list_feeds()
         if not feeds:
             return "No feeds configured. Use /addrss <uid-or-url>."
-        lines = [f"#{f['feed_id']}  uid {f['uid']}  last post {f.get('last_post_id') or '-'}" for f in feeds]
+        lines = []
+        for f in feeds:
+            line = f"#{f['feed_id']}  uid {f['uid']}  last post {f.get('last_post_id') or '-'}  checked {f.get('last_checked_at') or 'never'}"
+            if f.get("last_error"):
+                line += f"\n    error: {f['last_error']}"
+            lines.append(line)
         return "\n".join(lines)
 
     async def cmd_addrss(self, _m: dict[str, Any], args: list[str]) -> str:

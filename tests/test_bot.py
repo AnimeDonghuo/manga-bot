@@ -2,6 +2,7 @@ import mongomock
 import pytest
 
 from bot import CommandRouter, Context
+import store as st
 from store import Store
 
 OWNER = 1001
@@ -121,3 +122,13 @@ async def test_help_lists_all_required_commands(env):
 async def test_command_with_bot_username_suffix(env):
     router, _, _ = env
     assert await router.handle_message(msg("/ping@my_bot")) == "pong"
+
+
+@pytest.mark.asyncio
+async def test_rss_shows_last_error_and_check_time(env):
+    router, store, _ = env
+    await router.handle_message(msg("/addrss 7453780346"))
+    store.update_feed("7453780346", last_error="Weibo timeline API returned ok=0: visitor required",
+                      last_checked_at=st.utcnow())
+    out = await router.handle_message(msg("/rss"))
+    assert "error: Weibo timeline API returned ok=0" in out and "checked" in out

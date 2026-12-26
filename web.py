@@ -58,9 +58,16 @@ def build_app(store: Any, dashboard_password: str | None, worker_ids: Callable[[
             return web.Response(status=401, text="Authentication required", headers={"WWW-Authenticate": 'Basic realm="owner"'})
         return web.Response(text=render_dashboard(store), content_type="text/html")
 
+    async def root(request: web.Request) -> web.Response:
+        # Unauthenticated "/" answers 200 so HTTP health probes that hit the root pass.
+        # It reveals no data; with valid owner credentials it serves the dashboard.
+        if dashboard_password and _check_basic(request, dashboard_password):
+            return await dashboard(request)
+        return web.json_response({"status": "ok", "dashboard": "owner login required"})
+
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/readyz", readyz)
-    app.router.add_get("/", dashboard)
+    app.router.add_get("/", root)
     app.router.add_get("/dashboard", dashboard)
     return app
 
@@ -76,7 +83,7 @@ def render_dashboard(store: Any) -> str:
     uploads = store.recent_uploads(limit=25)
     errors = store.recent_jobs(limit=25, statuses=["failed", "blocked"])
     rows = lambda items, cols: "".join("<tr>" + "".join(f"<td>{c}</td>" for c in cols(i)) + "</tr>" for i in items)
-    feed_rows = rows(feeds, lambda f: [_e(f["feed_id"]), _e(f["uid"]), _e(f.get("last_post_id")), _e(f.get("last_checked_at"))])
+    feed_rows = rows(feeds, lambda f: [_e(f["feed_id"]), _e(f["uid"]), _e(f.get("last_post_id")), _e(f.get("last_checked_at")), _e(f.get("last_error"))])
     queue_rows = rows(queued, lambda j: [_e(j["_id"]), _e(j["status"]), _e(j.get("attempts")), _e(j.get("label"))])
     upload_rows = rows(uploads, lambda j: [_e(j["_id"]), _e(j.get("label")), _e(j.get("size_bytes")), _e(j.get("tg_message_id")), _e(j.get("uploaded_at"))])
     error_rows = rows(errors, lambda j: [_e(j["_id"]), _e(j["status"]), _e(j.get("error"))])
@@ -90,7 +97,7 @@ h2{{margin-top:28px}}</style></head><body>
 <p>Feeds: <b>{_e(s['feeds'])}</b> · Posts: <b>{_e(s['posts'])}</b> · Failed: <b>{_e(s['failed'])}</b> · Blocked: <b>{_e(s['blocked'])}</b></p>
 <p>Jobs by status: {_e(s['jobs'])}</p>
 <h2>Uploads</h2><ul>{up or '<li>none</li>'}</ul>
-<h2>Feeds</h2><table><tr><th>ID</th><th>UID</th><th>Last post</th><th>Last checked</th></tr>{feed_rows}</table>
+<h2>Feeds</h2><table><tr><th>ID</th><th>UID</th><th>Last post</th><th>Last checked</th><th>Last error</th></tr>{feed_rows}</table>
 <h2>Queue / in progress</h2><table><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Label</th></tr>{queue_rows}</table>
 <h2>Recent channel uploads</h2><table><tr><th>Job</th><th>Label</th><th>Bytes</th><th>Message ID</th><th>Uploaded</th></tr>{upload_rows}</table>
 <h2>Errors</h2><table><tr><th>Job</th><th>Status</th><th>Error</th></tr>{error_rows}</table>

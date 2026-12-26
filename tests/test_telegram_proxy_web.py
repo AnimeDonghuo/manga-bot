@@ -198,7 +198,7 @@ def test_healthz_is_200_and_dashboard_requires_owner_auth():
             assert h.status == 200 and (await h.json()) == {"status": "ok"}
             assert (await c.get("/dashboard")).status == 401
             bad = base64.b64encode(b"owner:wrong").decode()
-            assert (await c.get("/", headers={"Authorization": f"Basic {bad}"})).status == 401
+            assert (await c.get("/dashboard", headers={"Authorization": f"Basic {bad}"})).status == 401
             good = base64.b64encode(b"owner:s3cret-pass").decode()
             r = await c.get("/dashboard", headers={"Authorization": f"Basic {good}"})
             assert r.status == 200
@@ -230,4 +230,33 @@ def test_readyz_ok_with_fresh_heartbeat():
         async with TestClient(TestServer(app)) as c:
             r = await c.get("/readyz")
             assert r.status == 200 and (await r.json())["ready"] is True
+    run(go())
+
+
+def test_root_is_200_for_unauthenticated_probes_and_dashboard_for_owner():
+    import base64
+    from aiohttp.test_utils import TestClient
+    store = _web_store()
+    store.enqueue("7453780346", "2", "text", {})
+    app = build_app(store, dashboard_password="pw-123456", worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            probe = await c.get("/")
+            assert probe.status == 200
+            body = await probe.text()
+            assert "7453780346" not in body and "queued" not in body  # no data without login
+            ok = base64.b64encode(b"owner:pw-123456").decode()
+            dash = await c.get("/", headers={"Authorization": f"Basic {ok}"})
+            assert dash.status == 200 and "7453780346" in await dash.text()
+    run(go())
+
+
+def test_root_is_503_html_free_when_dashboard_disabled_but_still_probe_safe():
+    from aiohttp.test_utils import TestClient
+    app = build_app(_web_store(), dashboard_password=None, worker_ids=lambda: [])
+
+    async def go():
+        async with TestClient(TestServer(app)) as c:
+            assert (await c.get("/")).status == 200
     run(go())

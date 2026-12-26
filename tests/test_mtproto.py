@@ -1,6 +1,5 @@
 import asyncio
 import importlib.metadata as md
-import os
 
 import pytest
 
